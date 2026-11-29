@@ -4,6 +4,18 @@
 
 Docker Composeにより、**手元のMac・一般的な検証用PC・本番のNVIDIA GB10（Linux `arm64` / 128GB）**のどのPCでも同じコマンドで再現・実行できます。
 
+## 外部開発パートナーの方へ
+
+`feat/external-development` は、外部開発パートナーがMVPを確認し、必要な修正や改善を提案するための専用の開発ブランチです。まず [技術要件](docs/requirements.md) と [開発引き継ぎ・開発ルール](docs/handover.md) を参照してください。主な実装は `frontend/`（画面・録音・アバター）、`backend/`（API・音声処理・議事整理・SQLite）、`config/`（モデル設定）にあります。
+
+### 修正・改善を共有する手順
+
+1. `feat/external-development` を起点に、変更ごとの作業ブランチを作成します。元リポジトリに書き込み権限がなければ、ご自身のGitHubアカウントまたは所属組織のforkで作業してください。
+2. 変更をコミットして作業ブランチにpushし、元リポジトリの **`feat/external-development` をベース**にPull Requestを作成します。
+3. Pull Requestに、変更の目的、変更内容、確認手順と結果、未確認事項を記載し、URLをプロジェクト担当者へ共有してください。`main`・`develop` には直接pushせず、取り込みはプロジェクト側がレビュー後に判断します。
+
+動作確認には架空の会議を使ってください。実際の録音や会議データ、機密設定、レビュー中のローカル成果物はこのブランチに含めていません。初回のビルド・文字起こしには、環境によってイメージ、依存パッケージ、モデルの取得が必要です。まずは起動した端末のブラウザから確認してください。
+
 ---
 
 ## 主な機能（MVP v0.1 実装済み）
@@ -19,15 +31,24 @@ Docker Composeにより、**手元のMac・一般的な検証用PC・本番のNV
 
 ## 起動方法1：手元のMac / 一般PCでDocker起動する（おすすめ）
 
-Docker Desktopを起動した状態で、以下を実行します。
+Docker Desktopを起動した状態で、クローン先のフォルダに移動して以下を実行します。
 
 ```bash
-cd /Users/yasuyuki/Projects/meeting-facilitator-ai
-docker compose up --build
+APP_PORT=127.0.0.1:8000 docker compose up --build
 ```
 
 起動したらブラウザで **`http://localhost:8000`** を開き、初期パスコード **`1234`** でログインしてください。
 （パスコードを変更する場合は `APP_PASSCODE=任意のパスコード docker compose up` で指定できます）
+
+### MacBook NeoからMac mini上の検証環境を開く（SSHトンネル）
+
+Mac miniでアプリが `127.0.0.1:8000` で起動しており、MacBook NeoからSSH接続できることが前提です。同じネットワーク上のMacBook Neoの「ターミナル」で、ユーザー名とLAN内IPアドレスを実際の値に置き換えて実行します。
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:127.0.0.1:8000 MAC_MINI_USER@MAC_MINI_LAN_IP
+```
+
+SSH接続を維持したまま、MacBook Neoのブラウザで `http://localhost:18000/` を開きます。検証が終わったら、ターミナルで `Ctrl+C` を押してトンネルを閉じます。
 
 ### 手元のMacで動かしながら、頭脳だけGB10のOllamaにつなぐ場合
 別ターミナルでGB10の `11434` ポートをSSH転送しておくと、Docker内の `app` コンテナ（`host.docker.internal:11434`）からGB10上のローカルLLMをそのまま呼び出せます。
