@@ -1,5 +1,8 @@
 import {
   apiJson,
+  type AgendaItem,
+  type AgendaItemInput,
+  type AgendaState,
   type BoardItem,
   type BoardMap,
   type MeetingSummaryInfo,
@@ -46,12 +49,28 @@ let currentMeetingId = "";
 let currentUtterances: Utterance[] = [];
 let currentBoard: BoardMap = emptyBoard();
 let editingBoardItemId: string | null = null;
+let currentAgendaState: AgendaState | null = null;
+let serverClockOffsetMs = 0;
+let agendaTickTimer = 0;
+let autoFacilitateEnabled = true;
+const localSentAutoEvents = new Set<string>();
+let pendingAutoNotify: { itemId: string; eventType: "warning" | "overtime" } | null = null;
+let autoNotifyInFlight = false;
+let lobbyAgendaDraft: AgendaItemInput[] = createDefaultAgendaDraft();
 
 let currentSocket: WebSocket | null = null;
 let mediaRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
 let voiceTalkRecorder: MediaRecorder | null = null;
 let sampleIdx = 0;
+
+function createDefaultAgendaDraft(): AgendaItemInput[] {
+  return [
+    { title: "前回課題・前提の確認", allocated_minutes: 10, goal: "持ち越し課題と本日のゴールを共有" },
+    { title: "デザイン・仕様案の確認", allocated_minutes: 25, goal: "修正方針と採用案を合意" },
+    { title: "素材支給・次回スケジュール確認", allocated_minutes: 10, goal: "担当と期限を確定" },
+  ];
+}
 
 function emptyBoard(): BoardMap {
   return {
@@ -211,6 +230,11 @@ function applyMeetingEditableState(): void {
     "addUtteranceBtn",
     "sampleUtteranceBtn",
     "askBtn",
+    "agendaStartBtn",
+    "agendaPauseBtn",
+    "agendaExtendBtn",
+    "agendaNextBtn",
+    "autoFacilitateCheck",
   ];
 
   for (const id of lockControls) {
@@ -232,6 +256,8 @@ function applyMeetingEditableState(): void {
 
   updateHintVisibility("idle");
   renderBoard(currentBoard);
+  renderAgendaHud();
+  renderAgendaDrawer();
 }
 
 async function playFacilitatorVoice(
@@ -438,6 +464,9 @@ function renderBoard(board: BoardMap): void {
   } else if (board.waiting_materials.length > 0) {
     $<HTMLElement>("nextFocusText").textContent =
       `素材待ち ${board.waiting_materials.length}件：${board.waiting_materials[0].content}`;
+  } else if (currentAgendaState?.current_item) {
+    $<HTMLElement>("nextFocusText").textContent =
+      `進行中：${currentAgendaState.current_item.title}`;
   } else {
     $<HTMLElement>("nextFocusText").textContent = "発言を聞き取りながら論点を整理します";
   }
@@ -564,6 +593,8 @@ function connectMeetingSocket(meetingId: string): void {
       } else if (msg.event === "board.updated" && msg.data?.board) {
         currentBoard = msg.data.board as BoardMap;
         renderBoard(currentBoard);
+      } else if (msg.event === "agenda.updated" && msg.data?.agenda_state) {
+        applyAgendaState(msg.data.agenda_state as AgendaState);
       } else if (msg.event === "avatar.state" && msg.data?.state && !echoGateActive) {
         avatar.setState(msg.data.state);
       } else if (msg.event === "facilitator.speak" && msg.data && !localVoiceActionInFlight) {
@@ -572,6 +603,9 @@ function connectMeetingSocket(meetingId: string): void {
         }
         if (msg.data.next_focus) {
           $<HTMLElement>("nextFocusText").textContent = String(msg.data.next_focus);
+        }
+        if (msg.data.agenda_state) {
+          applyAgendaState(msg.data.agenda_state as AgendaState);
         }
       } else if (msg.event === "meeting.completed" && currentMeeting) {
         currentMeeting.status = "completed";
@@ -641,17 +675,208 @@ async function refreshHealth(): Promise<void> {
   }
 }
 
+function getSelectedDurationMinutes(): number {
+  const checked = document.querySelector<HTMLInputElement>('input[name="duration_minutes"]:checked');
+  return Number(checked?.value || "45");
+}
+
+function updateLobbyAgendaTotal(): void {
+  const badge = document.getElementById("agendaTotalBadge");
+  if (!badge) return;
+  const targetMins = getSelectedDurationMinutes();
+  const totalMins = lobbyAgendaDraft.reduce(
+    (sum, item) => sum + (Number.isFinite(item.allocated_minutes) ? Math.max(0, item.allocated_minutes) : 0),
+    0,
+  );
+  const diff = totalMins - targetMins;
+  badge.classList.remove("is-match", "is-under", "is-over");
+  if (diff === 0) {
+    badge.classList.add("is-match");
+    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（一致）`;
+  } else if (diff < 0) {
+    badge.classList.add("is-under");
+    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（残り ${Math.abs(diff)}分）`;
+  } else {
+    badge.classList.add("is-over");
+    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（+${diff}分超過）`;
+  }
+}
+
+function renderLobbyAgendaBuilder(): void {
+  const list = document.getElementById("lobbyAgendaList") as HTMLOListElement | null;
+  if (!list) return;
+  list.replaceChildren();
+
+  lobbyAgendaDraft.forEach((item, idx) => {
+    const li = document.createElement("li");
+    li.className = "agenda-row";
+    li.dataset.index = String(idx);
+
+    const topRow = document.createElement("div");
+    topRow.className = "agenda-row-main";
+
+    const orderBadge = document.createElement("span");
+    orderBadge.className = "agenda-row-index";
+    orderBadge.textContent = String(idx + 1);
+
+    const titleInput = document.createElement("input");
+    titleInput.type = "text";
+    titleInput.className = "agenda-title-input";
+    titleInput.name = `agenda_title_${idx}`;
+    titleInput.placeholder = "議題タイトル（例：トップページ構成の確認）";
+    titleInput.value = item.title;
+    titleInput.setAttribute("aria-label", `議題${idx + 1}のタイトル`);
+    titleInput.addEventListener("input", () => {
+      lobbyAgendaDraft[idx].title = titleInput.value;
+      titleInput.removeAttribute("aria-invalid");
+    });
+
+    const minWrap = document.createElement("div");
+    minWrap.className = "agenda-min-wrap";
+
+    const minInput = document.createElement("input");
+    minInput.type = "number";
+    minInput.className = "agenda-min-input";
+    minInput.name = `agenda_minutes_${idx}`;
+    minInput.min = "1";
+    minInput.max = "240";
+    minInput.value = String(item.allocated_minutes);
+    minInput.setAttribute("aria-label", `議題${idx + 1}の配分時間（分）`);
+    minInput.addEventListener("input", () => {
+      const parsed = Number(minInput.value);
+      lobbyAgendaDraft[idx].allocated_minutes = Number.isFinite(parsed) ? parsed : 0;
+      minInput.removeAttribute("aria-invalid");
+      updateLobbyAgendaTotal();
+    });
+
+    const minUnit = document.createElement("span");
+    minUnit.className = "agenda-min-unit";
+    minUnit.textContent = "分";
+    minWrap.append(minInput, minUnit);
+
+    const rowBtns = document.createElement("div");
+    rowBtns.className = "agenda-row-actions";
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "btn-item-action";
+    upBtn.textContent = "↑";
+    upBtn.disabled = idx === 0;
+    upBtn.setAttribute("aria-label", `議題${idx + 1}を上へ移動`);
+    upBtn.addEventListener("click", () => {
+      if (idx === 0) return;
+      [lobbyAgendaDraft[idx - 1], lobbyAgendaDraft[idx]] = [
+        lobbyAgendaDraft[idx],
+        lobbyAgendaDraft[idx - 1],
+      ];
+      renderLobbyAgendaBuilder();
+    });
+
+    const downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "btn-item-action";
+    downBtn.textContent = "↓";
+    downBtn.disabled = idx === lobbyAgendaDraft.length - 1;
+    downBtn.setAttribute("aria-label", `議題${idx + 1}を下へ移動`);
+    downBtn.addEventListener("click", () => {
+      if (idx >= lobbyAgendaDraft.length - 1) return;
+      [lobbyAgendaDraft[idx], lobbyAgendaDraft[idx + 1]] = [
+        lobbyAgendaDraft[idx + 1],
+        lobbyAgendaDraft[idx],
+      ];
+      renderLobbyAgendaBuilder();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-item-action btn-item-delete";
+    delBtn.textContent = "✕";
+    delBtn.disabled = lobbyAgendaDraft.length <= 1;
+    delBtn.setAttribute("aria-label", `議題${idx + 1}を削除`);
+    delBtn.addEventListener("click", () => {
+      if (lobbyAgendaDraft.length <= 1) return;
+      lobbyAgendaDraft.splice(idx, 1);
+      renderLobbyAgendaBuilder();
+    });
+
+    rowBtns.append(upBtn, downBtn, delBtn);
+    topRow.append(orderBadge, titleInput, minWrap, rowBtns);
+
+    const goalInput = document.createElement("input");
+    goalInput.type = "text";
+    goalInput.className = "agenda-goal-input";
+    goalInput.name = `agenda_goal_${idx}`;
+    goalInput.placeholder = "任意ゴールメモ（例：修正方針と納期を合意する）";
+    goalInput.value = item.goal;
+    goalInput.setAttribute("aria-label", `議題${idx + 1}のゴールメモ`);
+    goalInput.addEventListener("input", () => {
+      lobbyAgendaDraft[idx].goal = goalInput.value;
+    });
+
+    li.append(topRow, goalInput);
+    list.appendChild(li);
+  });
+
+  updateLobbyAgendaTotal();
+}
+
+function distributeLobbyAgendaMinutes(): void {
+  if (lobbyAgendaDraft.length === 0) return;
+  const target = getSelectedDurationMinutes();
+  const base = Math.max(1, Math.floor(target / lobbyAgendaDraft.length));
+  let rem = Math.max(0, target - base * lobbyAgendaDraft.length);
+  lobbyAgendaDraft = lobbyAgendaDraft.map((item) => {
+    const extra = rem > 0 ? 1 : 0;
+    if (rem > 0) rem -= 1;
+    return { ...item, allocated_minutes: base + extra };
+  });
+  renderLobbyAgendaBuilder();
+}
+
+function applyLobbyAgendaTemplate(): void {
+  const target = getSelectedDurationMinutes();
+  const presets: Record<number, number[]> = {
+    30: [5, 15, 5, 5],
+    45: [10, 20, 10, 5],
+    60: [10, 28, 14, 8],
+    90: [15, 45, 20, 10],
+  };
+  const mins = presets[target] || [
+    Math.max(5, Math.round(target * 0.2)),
+    Math.max(10, Math.round(target * 0.45)),
+    Math.max(5, Math.round(target * 0.22)),
+    Math.max(5, target - Math.round(target * 0.2) - Math.round(target * 0.45) - Math.round(target * 0.22)),
+  ];
+  lobbyAgendaDraft = [
+    { title: "前回持ち越し・課題の確認", allocated_minutes: mins[0], goal: "未決定事項と支給素材の状況確認" },
+    { title: "本題（構成・デザイン確認）", allocated_minutes: mins[1], goal: "主要仕様と方針の合意" },
+    { title: "素材・スケジュール調整", allocated_minutes: mins[2], goal: "支給期限と担当者の確定" },
+    { title: "まとめ・次回日程の確認", allocated_minutes: mins[3], goal: "ネクストアクションと次回予定の共有" },
+  ];
+  renderLobbyAgendaBuilder();
+}
+
 function updateCarryOverHintForProject(projectId: string): void {
   const label = $<HTMLElement>("lobbyCarryOverLabel");
   const titleInput = $<HTMLInputElement>("lobbyMeetingTitle");
+  const insertCarryBtn = document.getElementById("insertCarryOverAgendaBtn") as HTMLButtonElement | null;
   const projectMeetings = lobbyMeetings.filter((m) => m.project_id === projectId);
   const latest = projectMeetings[0];
   if (latest && latest.board_counts) {
     const mat = latest.board_counts.waiting_materials || 0;
     const und = latest.board_counts.undecided || 0;
     label.textContent = `前回会議の「素材待ち（${mat}件）」「未決定事項（${und}件）」を初期ボードへ自動引き継ぎする`;
+    if (insertCarryBtn) {
+      const hasCarryItems = mat + und > 0;
+      const alreadyExists = lobbyAgendaDraft.some((it) => it.title.includes("前回持ち越し"));
+      insertCarryBtn.hidden = !hasCarryItems || alreadyExists;
+      insertCarryBtn.textContent = `＋ 前回持ち越し確認(${mat + und}件)を先頭へ`;
+    }
   } else {
     label.textContent = "前回会議の「素材待ち」「未決定事項」を初期ボードへ自動引き継ぎする";
+    if (insertCarryBtn) {
+      insertCarryBtn.hidden = true;
+    }
   }
 
   const nextNo = projectMeetings.length + 1;
@@ -739,7 +964,8 @@ function renderLobbyMeetings(): void {
     };
     const summary = document.createElement("p");
     summary.className = "lobby-card-summary";
-    summary.textContent = `決定 ${counts.decisions}件 ・ 要望 ${counts.requests}件 ・ 素材待ち ${counts.waiting_materials}件 ・ 未決定 ${counts.undecided}件（発言 ${m.utterance_count ?? 0}件）`;
+    const agendaPart = (m.agenda_count ?? 0) > 0 ? `議題 ${m.agenda_count}件 ・ ` : "";
+    summary.textContent = `${agendaPart}決定 ${counts.decisions}件 ・ 要望 ${counts.requests}件 ・ 素材待ち ${counts.waiting_materials}件 ・ 未決定 ${counts.undecided}件（発言 ${m.utterance_count ?? 0}件）`;
 
     main.append(meta, title, summary);
 
@@ -834,7 +1060,505 @@ async function loadLobbyData(preferredProjectId?: string): Promise<void> {
   renderLobbyMeetings();
 }
 
+function formatMinSec(totalSec: number): string {
+  const abs = Math.max(0, Math.floor(Math.abs(totalSec)));
+  const mins = Math.floor(abs / 60);
+  const secs = abs % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function computeLiveItemTiming(item: AgendaItem): {
+  actualSec: number;
+  allocatedSec: number;
+  remainingSec: number;
+  isWarning: boolean;
+  isOvertime: boolean;
+} {
+  let actualSec = item.actual_seconds;
+  if (item.status === "in_progress" && !item.is_paused && item.started_at) {
+    const startedMs = Date.parse(item.started_at);
+    if (!Number.isNaN(startedMs)) {
+      const nowMs = Date.now() + serverClockOffsetMs;
+      const liveDelta = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+      actualSec = item.elapsed_seconds + liveDelta;
+    }
+  }
+  const allocatedSec = Math.max(60, item.allocated_minutes * 60);
+  const remainingSec = allocatedSec - actualSec;
+  const isOvertime = remainingSec <= 0;
+  const isWarning = !isOvertime && remainingSec <= item.warning_threshold_seconds;
+  return { actualSec, allocatedSec, remainingSec, isWarning, isOvertime };
+}
+
+function isBusyForAutoSpeak(): boolean {
+  return (
+    echoGateActive ||
+    localVoiceActionInFlight ||
+    autoNotifyInFlight ||
+    (mediaRecorder !== null && mediaRecorder.state === "recording") ||
+    (voiceTalkRecorder !== null && voiceTalkRecorder.state === "recording")
+  );
+}
+
+function stopAgendaTicker(): void {
+  if (agendaTickTimer) {
+    window.clearInterval(agendaTickTimer);
+    agendaTickTimer = 0;
+  }
+}
+
+function ensureAgendaTicker(): void {
+  if (agendaTickTimer) return;
+  agendaTickTimer = window.setInterval(tickAgendaTimer, 1000);
+}
+
+function applyAgendaState(state: AgendaState | null): void {
+  currentAgendaState = state;
+  if (state?.server_now) {
+    const parsedServer = Date.parse(state.server_now);
+    if (!Number.isNaN(parsedServer)) {
+      serverClockOffsetMs = parsedServer - Date.now();
+    }
+  }
+
+  if (state) {
+    for (const item of state.items) {
+      if (!item.warned_at) {
+        localSentAutoEvents.delete(`${item.id}:warning`);
+      }
+      if (!item.overtime_notified_at) {
+        localSentAutoEvents.delete(`${item.id}:overtime`);
+      }
+    }
+    if (pendingAutoNotify) {
+      const cur = state.current_item;
+      if (!cur || cur.id !== pendingAutoNotify.itemId || cur.is_paused) {
+        pendingAutoNotify = null;
+      }
+    }
+  } else {
+    pendingAutoNotify = null;
+  }
+
+  renderAgendaHud();
+  renderAgendaDrawer();
+
+  if (!isCurrentMeetingCompleted() && state && state.items.length > 0 && state.current_item) {
+    ensureAgendaTicker();
+  } else {
+    stopAgendaTicker();
+  }
+}
+
+function renderAgendaHud(): void {
+  const card = document.getElementById("hudAgendaCard") as HTMLElement | null;
+  if (!card) return;
+  const state = currentAgendaState;
+  if (!state || state.total_count === 0) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+
+  const stepBadge = $<HTMLSpanElement>("agendaStepBadge");
+  const titleEl = $<HTMLParagraphElement>("agendaCurrentTitle");
+  const goalEl = $<HTMLParagraphElement>("agendaCurrentGoal");
+  const progressBar = $<HTMLProgressElement>("agendaProgressBar");
+  const timeRemEl = $<HTMLSpanElement>("agendaTimeRemaining");
+  const timeAllocEl = $<HTMLSpanElement>("agendaTimeAllocated");
+  const startBtn = $<HTMLButtonElement>("agendaStartBtn");
+  const runningBox = $<HTMLDivElement>("agendaRunningControls");
+  const pauseBtn = $<HTMLButtonElement>("agendaPauseBtn");
+  const nextBtn = $<HTMLButtonElement>("agendaNextBtn");
+  const nextPreviewEl = $<HTMLParagraphElement>("agendaNextPreview");
+
+  const completed = isCurrentMeetingCompleted();
+  const cur = state.current_item;
+  const nextItem = state.next_item;
+
+  if (cur) {
+    const curIndex = state.items.findIndex((it) => it.id === cur.id);
+    stepBadge.textContent = `${curIndex + 1} / ${state.total_count}`;
+    titleEl.textContent = cur.title;
+    if (cur.goal) {
+      goalEl.textContent = `ゴール: ${cur.goal}`;
+      goalEl.hidden = false;
+    } else {
+      goalEl.hidden = true;
+    }
+
+    const timing = computeLiveItemTiming(cur);
+    progressBar.max = timing.allocatedSec;
+    progressBar.value = Math.min(timing.allocatedSec, Math.max(0, timing.actualSec));
+
+    if (cur.is_paused) {
+      card.dataset.urgency = "paused";
+      timeRemEl.textContent = `⏸ 一時停止中（残り ${formatMinSec(timing.remainingSec)}）`;
+    } else if (timing.isOvertime) {
+      card.dataset.urgency = "overtime";
+      timeRemEl.textContent = `⏱️ +${formatMinSec(timing.remainingSec)} 超過`;
+    } else if (timing.isWarning) {
+      card.dataset.urgency = "warning";
+      timeRemEl.textContent = `残り ${formatMinSec(timing.remainingSec)}`;
+    } else {
+      card.dataset.urgency = "normal";
+      timeRemEl.textContent = `残り ${formatMinSec(timing.remainingSec)}`;
+    }
+    timeAllocEl.textContent = `予定 ${cur.allocated_minutes}分`;
+
+    startBtn.hidden = true;
+    runningBox.hidden = completed;
+    pauseBtn.textContent = cur.is_paused ? "▶ 再開" : "⏸ 一時停止";
+    nextBtn.textContent = nextItem ? "次へ ▶" : "完了 ▶";
+
+    // 全体残り分数目安を設定ドロワーへ連動
+    const liveTotalRemSec = state.items.reduce((acc, it) => {
+      if (it.id === cur.id) return acc + Math.max(0, timing.remainingSec);
+      if (it.status === "pending") return acc + Math.max(0, it.remaining_seconds);
+      return acc;
+    }, 0);
+    $<HTMLInputElement>("remainingInput").value = String(
+      Math.max(1, Math.ceil(liveTotalRemSec / 60)),
+    );
+  } else if (state.all_done) {
+    card.dataset.urgency = "idle";
+    stepBadge.textContent = `完了 ${state.total_count} / ${state.total_count}`;
+    titleEl.textContent = "すべてのアジェンダが完了しました";
+    goalEl.hidden = true;
+    progressBar.max = 100;
+    progressBar.value = 100;
+    timeRemEl.textContent = "全議題完了";
+    timeAllocEl.textContent = `合計予定 ${state.total_allocated_minutes}分`;
+    startBtn.hidden = true;
+    runningBox.hidden = true;
+  } else {
+    const firstPending = state.next_item || state.items[0];
+    card.dataset.urgency = "idle";
+    stepBadge.textContent = `${state.completed_count} / ${state.total_count}`;
+    if (completed) {
+      titleEl.textContent = firstPending
+        ? `未消化の議題：${firstPending.title}`
+        : "会議完了";
+      goalEl.hidden = true;
+      progressBar.max = Math.max(1, state.total_count);
+      progressBar.value = state.completed_count;
+      timeRemEl.textContent = `会議完了（${state.completed_count}/${state.total_count} 議題消化）`;
+    } else {
+      titleEl.textContent = firstPending
+        ? `${state.has_started ? "次の議題" : "第1議題"}：${firstPending.title}`
+        : "会議開始前";
+      if (firstPending?.goal) {
+        goalEl.textContent = `ゴール: ${firstPending.goal}`;
+        goalEl.hidden = false;
+      } else {
+        goalEl.hidden = true;
+      }
+      progressBar.max = 100;
+      progressBar.value = 0;
+      timeRemEl.textContent = state.has_started
+        ? `再開待機中（${state.completed_count}/${state.total_count} 完了）`
+        : `開始待機中（全${state.total_count}議題）`;
+    }
+    timeAllocEl.textContent = `合計 ${state.total_allocated_minutes}分`;
+    startBtn.hidden = completed;
+    startBtn.textContent = state.has_started
+      ? "▶ 次の議題を再開（アバター案内）"
+      : "▶ 会議を開始（アバター案内）";
+    runningBox.hidden = true;
+  }
+
+  if (nextItem && cur) {
+    nextPreviewEl.textContent = `次：${nextItem.title}（${nextItem.allocated_minutes}分）`;
+    nextPreviewEl.hidden = false;
+  } else {
+    nextPreviewEl.hidden = true;
+  }
+}
+
+function renderAgendaDrawer(): void {
+  const list = document.getElementById("agendaDrawerList") as HTMLOListElement | null;
+  const summary = document.getElementById("agendaDrawerSummary");
+  if (!list || !summary) return;
+  const state = currentAgendaState;
+  list.replaceChildren();
+
+  if (!state || state.items.length === 0) {
+    summary.textContent = "構造化アジェンダは登録されていません";
+    const emptyLi = document.createElement("li");
+    emptyLi.className = "empty-hint";
+    emptyLi.textContent = "この会議には時間配分付きのアジェンダが設定されていません。";
+    list.appendChild(emptyLi);
+    return;
+  }
+
+  summary.textContent = `完了 ${state.completed_count} / ${state.total_count} 議題 ・ 合計予定 ${state.total_allocated_minutes}分`;
+  const completed = isCurrentMeetingCompleted();
+
+  state.items.forEach((item, idx) => {
+    const li = document.createElement("li");
+    li.className = `agenda-drawer-item is-${item.status}`;
+    if (item.status === "in_progress") {
+      li.setAttribute("aria-current", "step");
+    }
+
+    const head = document.createElement("div");
+    head.className = "agenda-drawer-item-head";
+
+    const badge = document.createElement("span");
+    badge.className = "agenda-drawer-status";
+    if (item.status === "in_progress") {
+      badge.textContent = item.is_paused ? "⏸ 一時停止" : "▶ 進行中";
+    } else if (item.status === "done") {
+      badge.textContent = "✓ 完了";
+    } else if (item.status === "skipped") {
+      badge.textContent = "⏭ スキップ";
+    } else {
+      badge.textContent = `予定 ${idx + 1}`;
+    }
+
+    const timeText = document.createElement("span");
+    timeText.className = "agenda-drawer-time";
+    if (item.status === "in_progress") {
+      const t = computeLiveItemTiming(item);
+      timeText.textContent = t.isOvertime
+        ? `予定 ${item.allocated_minutes}分 / +${formatMinSec(t.remainingSec)} 超過`
+        : `予定 ${item.allocated_minutes}分 / 残り ${formatMinSec(t.remainingSec)}`;
+    } else if (item.status === "done" || item.status === "skipped") {
+      timeText.textContent = `予定 ${item.allocated_minutes}分 / 実績 ${formatMinSec(item.actual_seconds)}`;
+    } else {
+      timeText.textContent = `予定 ${item.allocated_minutes}分`;
+    }
+
+    head.append(badge, timeText);
+
+    const title = document.createElement("h3");
+    title.className = "agenda-drawer-item-title";
+    title.textContent = `${idx + 1}. ${item.title}`;
+
+    li.append(head, title);
+
+    if (item.goal) {
+      const goal = document.createElement("p");
+      goal.className = "agenda-drawer-item-goal";
+      goal.textContent = `ゴール: ${item.goal}`;
+      li.appendChild(goal);
+    }
+
+    if (!completed) {
+      const actions = document.createElement("div");
+      actions.className = "agenda-drawer-item-actions";
+
+      if (item.status !== "in_progress") {
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "btn-mini-dark";
+        switchBtn.textContent = item.status === "pending" ? "▶ この議題を開始" : "↺ 再開する";
+        switchBtn.addEventListener("click", async () => {
+          await runAgendaCommand("start", { item_id: item.id, speak: true });
+        });
+        actions.appendChild(switchBtn);
+      } else {
+        const skipBtn = document.createElement("button");
+        skipBtn.type = "button";
+        skipBtn.className = "btn-mini-dark";
+        skipBtn.textContent = "⏭ スキップして次へ";
+        skipBtn.addEventListener("click", async () => {
+          await runAgendaCommand("next", { skip_current: true, speak: true });
+        });
+        actions.appendChild(skipBtn);
+      }
+      li.appendChild(actions);
+    }
+
+    list.appendChild(li);
+  });
+}
+
+async function runAgendaCommand(
+  endpoint: "start" | "next" | "pause-toggle" | "extend",
+  body: Record<string, unknown> = {},
+): Promise<void> {
+  if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  const shouldSpeak = endpoint === "start" || endpoint === "next" || Boolean(body.speak);
+  if (shouldSpeak) {
+    hasStartedDialogue = true;
+    localVoiceActionInFlight = true;
+    avatar.setState("thinking");
+  }
+  try {
+    const res = await apiJson<{
+      agenda_state: AgendaState;
+      is_paused?: boolean;
+      spoken_message?: string;
+      next_focus?: string;
+      audio_url?: string | null;
+    }>(`/api/meetings/${currentMeetingId}/agenda/${endpoint}`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...body,
+        ...(shouldSpeak
+          ? {
+              model: $<HTMLInputElement>("modelInput").value.trim(),
+              use_mock: shouldUseMock(),
+            }
+          : {}),
+      }),
+    });
+
+    applyAgendaState(res.agenda_state);
+    if (res.next_focus) {
+      $<HTMLElement>("nextFocusText").textContent = res.next_focus;
+    }
+    if (endpoint === "pause-toggle") {
+      showToast(res.is_paused ? "アジェンダタイマーを一時停止しました。" : "アジェンダタイマーを再開しました。", "info");
+    } else if (endpoint === "extend") {
+      showToast("現在の議題を5分延長しました。", "success");
+    }
+
+    if (shouldSpeak && res.spoken_message) {
+      await playFacilitatorVoice(res.spoken_message, res.audio_url || null, () => {
+        localVoiceActionInFlight = false;
+      });
+    } else if (shouldSpeak) {
+      localVoiceActionInFlight = false;
+      avatar.setState("idle");
+    }
+  } catch (err) {
+    if (shouldSpeak) {
+      localVoiceActionInFlight = false;
+      avatar.setState("idle");
+    }
+    showToast((err as Error).message, "error");
+  }
+}
+
+async function dispatchAutoAgendaNotify(
+  itemId: string,
+  eventType: "warning" | "overtime",
+): Promise<void> {
+  if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  localSentAutoEvents.add(`${itemId}:${eventType}`);
+  pendingAutoNotify = null;
+  autoNotifyInFlight = true;
+  localVoiceActionInFlight = true;
+  hasStartedDialogue = true;
+  avatar.setState("thinking");
+
+  try {
+    const res = await apiJson<{
+      triggered: boolean;
+      agenda_state: AgendaState;
+      spoken_message?: string;
+      next_focus?: string;
+      audio_url?: string | null;
+    }>(`/api/meetings/${currentMeetingId}/agenda/auto-notify`, {
+      method: "POST",
+      body: JSON.stringify({
+        item_id: itemId,
+        event_type: eventType,
+        model: $<HTMLInputElement>("modelInput").value.trim(),
+        use_mock: shouldUseMock(),
+      }),
+    });
+
+    applyAgendaState(res.agenda_state);
+    if (!res.triggered) {
+      localVoiceActionInFlight = false;
+      autoNotifyInFlight = false;
+      avatar.setState("idle");
+      return;
+    }
+
+    if (res.next_focus) {
+      $<HTMLElement>("nextFocusText").textContent = res.next_focus;
+    }
+    const liveStatus = document.getElementById("agendaLiveStatus");
+    if (liveStatus) {
+      liveStatus.textContent =
+        eventType === "overtime"
+          ? "現在の議題が予定時間を超過しました。AIファシリテーターが案内しています。"
+          : "現在の議題の残り時間が少なくなりました。AIファシリテーターが案内しています。";
+    }
+    showToast(
+      eventType === "overtime"
+        ? "⏱️ 予定時間到達のためAIが自動進行コメントを発話します"
+        : "⏰ 残り時間僅かのためAIが自動で声かけします",
+      "info",
+    );
+
+    await playFacilitatorVoice(res.spoken_message || "", res.audio_url || null, () => {
+      localVoiceActionInFlight = false;
+      autoNotifyInFlight = false;
+    });
+  } catch (err) {
+    localVoiceActionInFlight = false;
+    autoNotifyInFlight = false;
+    avatar.setState("idle");
+    showToast((err as Error).message, "error");
+  }
+}
+
+function queueOrDispatchAutoNotify(itemId: string, eventType: "warning" | "overtime"): void {
+  if (isBusyForAutoSpeak()) {
+    if (
+      !pendingAutoNotify ||
+      pendingAutoNotify.itemId !== itemId ||
+      eventType === "overtime"
+    ) {
+      pendingAutoNotify = { itemId, eventType };
+    }
+    return;
+  }
+  void dispatchAutoAgendaNotify(itemId, eventType);
+}
+
+function tickAgendaTimer(): void {
+  renderAgendaHud();
+  const drawer = document.getElementById("agendaDrawer") as HTMLDialogElement | null;
+  if (drawer?.open) {
+    renderAgendaDrawer();
+  }
+
+  const state = currentAgendaState;
+  const cur = state?.current_item;
+  if (!state || !cur || cur.is_paused || isCurrentMeetingCompleted() || !autoFacilitateEnabled) {
+    return;
+  }
+
+  const timing = computeLiveItemTiming(cur);
+  if (
+    timing.isOvertime &&
+    !cur.overtime_notified_at &&
+    !localSentAutoEvents.has(`${cur.id}:overtime`)
+  ) {
+    queueOrDispatchAutoNotify(cur.id, "overtime");
+    return;
+  }
+
+  if (
+    timing.isWarning &&
+    !cur.warned_at &&
+    !localSentAutoEvents.has(`${cur.id}:warning`)
+  ) {
+    queueOrDispatchAutoNotify(cur.id, "warning");
+    return;
+  }
+
+  if (
+    pendingAutoNotify &&
+    pendingAutoNotify.itemId === cur.id &&
+    !isBusyForAutoSpeak()
+  ) {
+    const nextEvent = pendingAutoNotify.eventType;
+    void dispatchAutoAgendaNotify(cur.id, nextEvent);
+  }
+}
+
 function stopActiveAudioAndSockets(): void {
+  stopAgendaTicker();
+  pendingAutoNotify = null;
+  autoNotifyInFlight = false;
+  localSentAutoEvents.clear();
   if (mediaRecorder && mediaRecorder.state === "recording") {
     mediaRecorder.stop();
   }
@@ -862,15 +1586,19 @@ async function enterLobbyView(preferredProjectId?: string): Promise<void> {
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
   $<HTMLElement>("lobbyView").hidden = false;
+  renderLobbyAgendaBuilder();
   await Promise.all([refreshHealth(), loadLobbyData(preferredProjectId)]);
 }
 
 async function selectMeeting(meetingId: string): Promise<void> {
   currentMeetingId = meetingId;
+  localSentAutoEvents.clear();
+  pendingAutoNotify = null;
   const detail = await apiJson<{
     meeting: MeetingSummaryInfo;
     utterances: Utterance[];
     board: BoardMap;
+    agenda_state?: AgendaState;
   }>(`/api/meetings/${meetingId}`);
 
   currentMeeting = detail.meeting;
@@ -885,6 +1613,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
   $<HTMLInputElement>("remainingInput").value = String(detail.meeting.duration_minutes || 45);
 
   renderUtterances(currentUtterances);
+  applyAgendaState(detail.agenda_state || null);
   applyMeetingEditableState();
   connectMeetingSocket(meetingId);
 }
@@ -1098,6 +1827,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           markdown_report?: string;
           audio_url?: string | null;
           board?: BoardMap;
+          agenda_state?: AgendaState;
         }>(`/api/meetings/${currentMeetingId}/voice-chat`, {
           method: "POST",
           body: fd,
@@ -1124,6 +1854,9 @@ async function startOrStopVoiceConversation(): Promise<void> {
         if (res.board) {
           currentBoard = res.board;
           renderBoard(currentBoard);
+        }
+        if (res.agenda_state) {
+          applyAgendaState(res.agenda_state);
         }
 
         if (res.is_summary && currentMeeting) {
@@ -1225,6 +1958,42 @@ function bindEvents(): void {
     });
   }
 
+  document.querySelectorAll<HTMLInputElement>('input[name="duration_minutes"]').forEach((radio) => {
+    radio.addEventListener("change", updateLobbyAgendaTotal);
+  });
+
+  $<HTMLButtonElement>("addAgendaRowBtn").addEventListener("click", () => {
+    lobbyAgendaDraft.push({ title: "", allocated_minutes: 10, goal: "" });
+    renderLobbyAgendaBuilder();
+    const newInput = document.querySelector<HTMLInputElement>(
+      `input[name="agenda_title_${lobbyAgendaDraft.length - 1}"]`,
+    );
+    newInput?.focus();
+  });
+
+  $<HTMLButtonElement>("agendaDistributeBtn").addEventListener("click", () => {
+    distributeLobbyAgendaMinutes();
+    showToast("予定時間に合わせて各議題を均等配分しました。", "info");
+  });
+
+  $<HTMLButtonElement>("agendaTemplateBtn").addEventListener("click", () => {
+    applyLobbyAgendaTemplate();
+    showToast("定番アジェンダテンプレートを適用しました。", "info");
+  });
+
+  $<HTMLButtonElement>("insertCarryOverAgendaBtn").addEventListener("click", () => {
+    if (!lobbyAgendaDraft.some((it) => it.title.includes("前回持ち越し"))) {
+      lobbyAgendaDraft.unshift({
+        title: "前回持ち越し事項の確認",
+        allocated_minutes: 10,
+        goal: "素材待ち・未決定事項のステータスを確認する",
+      });
+      renderLobbyAgendaBuilder();
+      updateCarryOverHintForProject(lobbyProjectSel.value);
+      showToast("前回持ち越し確認を先頭議題に追加しました。", "info");
+    }
+  });
+
   $<HTMLFormElement>("lobbyCreateMeetingForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const startBtn = $<HTMLButtonElement>("lobbyStartMeetingBtn");
@@ -1234,10 +2003,35 @@ function bindEvents(): void {
       lobbyTitleInput.focus();
       return;
     }
-    const durationRadio = document.querySelector<HTMLInputElement>(
-      'input[name="duration_minutes"]:checked',
-    );
-    const durationMinutes = Number(durationRadio?.value || "45");
+
+    const validAgendaItems: AgendaItemInput[] = [];
+    for (let idx = 0; idx < lobbyAgendaDraft.length; idx += 1) {
+      const item = lobbyAgendaDraft[idx];
+      const itemTitle = item.title.trim();
+      if (!itemTitle) continue;
+      const mins = Number(item.allocated_minutes);
+      if (!Number.isInteger(mins) || mins < 1 || mins > 240) {
+        const minInput = document.querySelector<HTMLInputElement>(
+          `input[name="agenda_minutes_${idx}"]`,
+        );
+        if (minInput) {
+          minInput.setAttribute("aria-invalid", "true");
+          minInput.focus();
+        }
+        showToast(`議題「${itemTitle}」の時間は1〜240分の整数で入力してください。`, "error");
+        return;
+      }
+      validAgendaItems.push({
+        title: itemTitle,
+        allocated_minutes: mins,
+        goal: item.goal.trim(),
+      });
+    }
+
+    const durationMinutes =
+      validAgendaItems.length > 0
+        ? validAgendaItems.reduce((sum, item) => sum + item.allocated_minutes, 0)
+        : getSelectedDurationMinutes();
 
     startBtn.disabled = true;
     try {
@@ -1249,9 +2043,11 @@ function bindEvents(): void {
           agenda: $<HTMLTextAreaElement>("lobbyMeetingAgenda").value.trim(),
           duration_minutes: durationMinutes,
           carry_over: $<HTMLInputElement>("lobbyCarryOverCheck").checked,
+          agenda_items: validAgendaItems,
         }),
       });
       delete lobbyTitleInput.dataset.userEdited;
+      lobbyAgendaDraft = createDefaultAgendaDraft();
       await enterMeetingStage(res.meeting.id);
       showToast("会議室モニターを開始しました。", "success");
     } catch (err) {
@@ -1337,12 +2133,50 @@ function bindEvents(): void {
   const boardDrawer = $<HTMLDialogElement>("boardDrawer");
   const logDrawer = $<HTMLDialogElement>("logDrawer");
   const settingsDrawer = $<HTMLDialogElement>("settingsDrawer");
+  const agendaDrawer = $<HTMLDialogElement>("agendaDrawer");
 
   $<HTMLButtonElement>("openBoardDrawerBtn").addEventListener("click", () => boardDrawer.showModal());
   $<HTMLButtonElement>("topBoardBtn").addEventListener("click", () => boardDrawer.showModal());
   $<HTMLButtonElement>("openLogDrawerBtn").addEventListener("click", () => logDrawer.showModal());
   $<HTMLButtonElement>("inlineOpenLogBtn").addEventListener("click", () => logDrawer.showModal());
   $<HTMLButtonElement>("openSettingsDrawerBtn").addEventListener("click", () => settingsDrawer.showModal());
+  $<HTMLButtonElement>("openAgendaDrawerBtn").addEventListener("click", () => {
+    renderAgendaDrawer();
+    agendaDrawer.showModal();
+  });
+  $<HTMLButtonElement>("hudOpenAgendaBtn").addEventListener("click", () => {
+    renderAgendaDrawer();
+    agendaDrawer.showModal();
+  });
+
+  // アジェンダ・タイムキーパー操作
+  const autoCheck = $<HTMLInputElement>("autoFacilitateCheck");
+  autoFacilitateEnabled = autoCheck.checked;
+  autoCheck.addEventListener("change", () => {
+    autoFacilitateEnabled = autoCheck.checked;
+    if (!autoFacilitateEnabled) {
+      pendingAutoNotify = null;
+    }
+    showToast(
+      autoFacilitateEnabled
+        ? "アジェンダ時間に応じた自動声かけを ON にしました。"
+        : "アジェンダ自動声かけを OFF にしました（タイマー表示のみ継続）。",
+      "info",
+    );
+  });
+
+  $<HTMLButtonElement>("agendaStartBtn").addEventListener("click", () => {
+    void runAgendaCommand("start", { speak: true });
+  });
+  $<HTMLButtonElement>("agendaPauseBtn").addEventListener("click", () => {
+    void runAgendaCommand("pause-toggle");
+  });
+  $<HTMLButtonElement>("agendaExtendBtn").addEventListener("click", () => {
+    void runAgendaCommand("extend", { add_minutes: 5, speak: false });
+  });
+  $<HTMLButtonElement>("agendaNextBtn").addEventListener("click", () => {
+    void runAgendaCommand("next", { skip_current: false, speak: true });
+  });
 
   $<HTMLButtonElement>("soundToggleBtn").addEventListener("click", (e) => {
     soundEnabled = !soundEnabled;
@@ -1462,6 +2296,7 @@ function bindEvents(): void {
         next_actions: string[];
         markdown_report: string;
         audio_url: string | null;
+        agenda_state?: AgendaState;
       }>(`/api/meetings/${currentMeetingId}/summarize`, {
         method: "POST",
         body: JSON.stringify({
@@ -1470,6 +2305,9 @@ function bindEvents(): void {
         }),
       });
 
+      if (res.agenda_state) {
+        applyAgendaState(res.agenda_state);
+      }
       if (currentMeeting) {
         currentMeeting.status = "completed";
         currentMeeting.summary_markdown = res.markdown_report;
