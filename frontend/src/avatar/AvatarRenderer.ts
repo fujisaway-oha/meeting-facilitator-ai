@@ -1,9 +1,16 @@
+import { ThreeAvatarScene } from "./ThreeAvatarScene";
+
 export type AvatarState = "idle" | "listening" | "thinking" | "speaking";
+export type AvatarRenderMode = "auto" | "3d-builtin" | "3d-vrm" | "video" | "svg";
+export type ActiveAvatarMode = "3d-builtin" | "3d-vrm" | "video" | "svg";
 
 export interface AvatarRenderer {
   mount(container: HTMLElement): Promise<void>;
   setState(state: AvatarState, customLabel?: string): void;
   setUseCustomVideos(enabled: boolean): void;
+  setVrmModelUrl?(url: string | null): void;
+  setPreferredMode?(mode: AvatarRenderMode): void;
+  setActive?(active: boolean): void;
   bindAudioSource?(audioContext: AudioContext, sourceNode: AudioNode): void;
   dispose(): void;
 }
@@ -15,11 +22,119 @@ export const AVATAR_STATE_LABELS: Record<AvatarState, string> = {
   speaking: "🔊 AIファシリテーター発話中",
 };
 
+export const ACTIVE_AVATAR_MODE_LABELS: Record<ActiveAvatarMode, string> = {
+  "3d-builtin": "ビルトイン 3D アバター（Three.js）",
+  "3d-vrm": "VRM 3D キャラクター",
+  video: "カスタムループ動画（MP4）",
+  svg: "軽量 2D SVG（フォールバック）",
+};
+
+function createSvgFallbackElement(): HTMLDivElement {
+  const svgWrap = document.createElement("div");
+  svgWrap.className = "avatar-stage-figure";
+
+  const aura = document.createElement("div");
+  aura.className = "avatar-aura";
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 640 480");
+  svg.setAttribute("width", "640");
+  svg.setAttribute("height", "480");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("avatar-svg");
+
+  const mk = <K extends keyof SVGElementTagNameMap>(
+    tag: K,
+    attrs: Record<string, string>,
+  ): SVGElementTagNameMap[K] => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, v);
+    }
+    return el;
+  };
+
+  const jacket = mk("path", {
+    d: "M130 480 C142 356, 224 318, 320 318 C416 318, 498 356, 510 480 Z",
+    fill: "#335c81",
+  });
+  const shirt = mk("polygon", {
+    points: "282,320 358,320 338,430 302,430",
+    fill: "#fffdf9",
+  });
+  const tie = mk("polygon", {
+    points: "312,338 328,338 336,426 320,446 304,426",
+    fill: "#f97316",
+  });
+  const neck = mk("rect", {
+    x: "294",
+    y: "272",
+    width: "52",
+    height: "60",
+    rx: "20",
+    fill: "#fbd38d",
+  });
+
+  const earL = mk("circle", { cx: "208", cy: "198", r: "18", fill: "#fbd38d" });
+  const earR = mk("circle", { cx: "432", cy: "198", r: "18", fill: "#fbd38d" });
+  const head = mk("rect", {
+    x: "212",
+    y: "86",
+    width: "216",
+    height: "214",
+    rx: "98",
+    fill: "#fde68a",
+  });
+  const hair = mk("path", {
+    d: "M206 178 C206 82, 434 82, 434 178 C408 128, 356 116, 316 118 C268 120, 228 138, 206 178 Z",
+    fill: "#3b2f2f",
+  });
+
+  const browL = mk("rect", { x: "254", y: "162", width: "36", height: "6", rx: "3", fill: "#334155" });
+  const browR = mk("rect", { x: "350", y: "162", width: "36", height: "6", rx: "3", fill: "#334155" });
+
+  const eyeL = mk("circle", { cx: "272", cy: "190", r: "10", fill: "#0f172a" });
+  eyeL.classList.add("avatar-eye");
+  const eyeR = mk("circle", { cx: "368", cy: "190", r: "10", fill: "#0f172a" });
+  eyeR.classList.add("avatar-eye");
+
+  const cheekL = mk("ellipse", { cx: "248", cy: "218", rx: "16", ry: "9", fill: "#fca5a5", opacity: "0.45" });
+  const cheekR = mk("ellipse", { cx: "392", cy: "218", rx: "16", ry: "9", fill: "#fca5a5", opacity: "0.45" });
+
+  const mouth = mk("rect", {
+    x: "294",
+    y: "242",
+    width: "52",
+    height: "11",
+    rx: "6",
+    fill: "#be123c",
+  });
+  mouth.classList.add("avatar-mouth");
+
+  svg.append(
+    jacket,
+    shirt,
+    tie,
+    neck,
+    earL,
+    earR,
+    head,
+    hair,
+    browL,
+    browR,
+    eyeL,
+    eyeR,
+    cheekL,
+    cheekR,
+    mouth,
+  );
+  svgWrap.append(aura, svg);
+  return svgWrap;
+}
+
 /**
- * 全画面スピーカービュー対応アバターレンダラー（Phase 1）
- * - static/videos/ に idle.mp4 / talk.mp4 がある場合は全画面カバー動画で描画
- * - 未配置時は16:9大型モニターで見やすいバストアップSVGアバターを描画
- * - Phase 2 で Live2D / Three.js (VRM) へ差し替え可能な共通インターフェースを実装
+ * 既存の動画＋2D SVGアバターレンダラー（互換・軽量フォールバック用）
  */
 export class HybridVideoSvgAvatarRenderer implements AvatarRenderer {
   private container: HTMLElement | null = null;
@@ -58,109 +173,7 @@ export class HybridVideoSvgAvatarRenderer implements AvatarRenderer {
     vTalk.hidden = true;
     vTalk.setAttribute("aria-hidden", "true");
 
-    const svgWrap = document.createElement("div");
-    svgWrap.className = "avatar-stage-figure";
-
-    const aura = document.createElement("div");
-    aura.className = "avatar-aura";
-
-    const svgNS = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(svgNS, "svg");
-    svg.setAttribute("viewBox", "0 0 640 480");
-    svg.setAttribute("width", "640");
-    svg.setAttribute("height", "480");
-    svg.setAttribute("aria-hidden", "true");
-    svg.classList.add("avatar-svg");
-
-    const mk = <K extends keyof SVGElementTagNameMap>(
-      tag: K,
-      attrs: Record<string, string>,
-    ): SVGElementTagNameMap[K] => {
-      const el = document.createElementNS(svgNS, tag);
-      for (const [k, v] of Object.entries(attrs)) {
-        el.setAttribute(k, v);
-      }
-      return el;
-    };
-
-    // 肩・ジャケット（16:9バストアップ構図）
-    const jacket = mk("path", {
-      d: "M130 480 C142 356, 224 318, 320 318 C416 318, 498 356, 510 480 Z",
-      fill: "#1e3a8a",
-    });
-    const shirt = mk("polygon", {
-      points: "282,320 358,320 338,430 302,430",
-      fill: "#f8fafc",
-    });
-    const tie = mk("polygon", {
-      points: "312,338 328,338 336,426 320,446 304,426",
-      fill: "#38bdf8",
-    });
-    const neck = mk("rect", {
-      x: "294",
-      y: "272",
-      width: "52",
-      height: "60",
-      rx: "20",
-      fill: "#fbd38d",
-    });
-
-    // 頭部・髪・耳
-    const earL = mk("circle", { cx: "208", cy: "198", r: "18", fill: "#fbd38d" });
-    const earR = mk("circle", { cx: "432", cy: "198", r: "18", fill: "#fbd38d" });
-    const head = mk("rect", {
-      x: "212",
-      y: "86",
-      width: "216",
-      height: "214",
-      rx: "98",
-      fill: "#fde68a",
-    });
-    const hair = mk("path", {
-      d: "M206 178 C206 82, 434 82, 434 178 C408 128, 356 116, 316 118 C268 120, 228 138, 206 178 Z",
-      fill: "#1e293b",
-    });
-
-    // 眉・目・頬・口
-    const browL = mk("rect", { x: "254", y: "162", width: "36", height: "6", rx: "3", fill: "#334155" });
-    const browR = mk("rect", { x: "350", y: "162", width: "36", height: "6", rx: "3", fill: "#334155" });
-
-    const eyeL = mk("circle", { cx: "272", cy: "190", r: "10", fill: "#0f172a" });
-    eyeL.classList.add("avatar-eye");
-    const eyeR = mk("circle", { cx: "368", cy: "190", r: "10", fill: "#0f172a" });
-    eyeR.classList.add("avatar-eye");
-
-    const cheekL = mk("ellipse", { cx: "248", cy: "218", rx: "16", ry: "9", fill: "#fca5a5", opacity: "0.45" });
-    const cheekR = mk("ellipse", { cx: "392", cy: "218", rx: "16", ry: "9", fill: "#fca5a5", opacity: "0.45" });
-
-    const mouth = mk("rect", {
-      x: "294",
-      y: "242",
-      width: "52",
-      height: "11",
-      rx: "6",
-      fill: "#be123c",
-    });
-    mouth.classList.add("avatar-mouth");
-
-    svg.append(
-      jacket,
-      shirt,
-      tie,
-      neck,
-      earL,
-      earR,
-      head,
-      hair,
-      browL,
-      browR,
-      eyeL,
-      eyeR,
-      cheekL,
-      cheekR,
-      mouth,
-    );
-    svgWrap.append(aura, svg);
+    const svgWrap = createSvgFallbackElement();
 
     container.append(vIdle, vTalk, svgWrap);
     this.videoIdle = vIdle;
@@ -209,5 +222,259 @@ export class HybridVideoSvgAvatarRenderer implements AvatarRenderer {
     if (this.container) {
       this.container.replaceChildren();
     }
+  }
+}
+
+/**
+ * 案C：ハイブリッド 3D アバターレンダラー
+ * - 標準で Three.js ビルトイン 3D アバターを描画
+ * - static/models/*.vrm 配置時は自動で VRM 3D キャラクターへ切替
+ * - static/videos/idle.mp4 & talk.mp4 配置時（または明示切替時）は動画モードに対応
+ * - WebGL 非対応・ロスト時は自動で軽量 2D SVG へフォールバック
+ */
+export class Hybrid3DAvatarRenderer implements AvatarRenderer {
+  private container: HTMLElement | null = null;
+  private threeLayer: HTMLDivElement | null = null;
+  private threeScene: ThreeAvatarScene | null = null;
+  private videoIdle: HTMLVideoElement | null = null;
+  private videoTalk: HTMLVideoElement | null = null;
+  private svgWrap: HTMLDivElement | null = null;
+
+  private readonly onStateChange?: (label: string, state: AvatarState) => void;
+  private readonly onModeChange?: (activeMode: ActiveAvatarMode) => void;
+
+  private state: AvatarState = "idle";
+  private preferredMode: AvatarRenderMode = "auto";
+  private activeMode: ActiveAvatarMode = "svg";
+  private useVideos = false;
+  private vrmModelUrl: string | null = null;
+  private vrmLoadFailedUrl: string | null = null;
+  private webglAvailable = true;
+  private stageActive = true;
+  private modeApplyToken = 0;
+
+  constructor(
+    onStateChange?: (label: string, state: AvatarState) => void,
+    onModeChange?: (activeMode: ActiveAvatarMode) => void,
+  ) {
+    this.onStateChange = onStateChange;
+    this.onModeChange = onModeChange;
+  }
+
+  async mount(container: HTMLElement): Promise<void> {
+    this.disposeThreeOnly();
+    this.container = container;
+    container.replaceChildren();
+    container.dataset.state = this.state;
+
+    const threeLayer = document.createElement("div");
+    threeLayer.className = "avatar-3d-layer";
+    const glow = document.createElement("div");
+    glow.className = "avatar-3d-ambient";
+    threeLayer.appendChild(glow);
+
+    const vIdle = document.createElement("video");
+    vIdle.className = "avatar-video";
+    vIdle.width = 1920;
+    vIdle.height = 1080;
+    vIdle.muted = true;
+    vIdle.loop = true;
+    vIdle.playsInline = true;
+    vIdle.hidden = true;
+    vIdle.setAttribute("aria-hidden", "true");
+
+    const vTalk = document.createElement("video");
+    vTalk.className = "avatar-video";
+    vTalk.width = 1920;
+    vTalk.height = 1080;
+    vTalk.muted = true;
+    vTalk.loop = true;
+    vTalk.playsInline = true;
+    vTalk.hidden = true;
+    vTalk.setAttribute("aria-hidden", "true");
+
+    const svgWrap = createSvgFallbackElement();
+    svgWrap.hidden = true;
+
+    container.append(threeLayer, vIdle, vTalk, svgWrap);
+    this.threeLayer = threeLayer;
+    this.videoIdle = vIdle;
+    this.videoTalk = vTalk;
+    this.svgWrap = svgWrap;
+
+    try {
+      this.threeScene = new ThreeAvatarScene(threeLayer, () => {
+        this.webglAvailable = false;
+        void this.applyResolvedMode();
+      });
+      this.webglAvailable = true;
+      this.threeScene.setState(this.state);
+      this.threeScene.setActive(this.stageActive);
+    } catch {
+      this.webglAvailable = false;
+      this.threeScene = null;
+    }
+
+    await this.applyResolvedMode();
+  }
+
+  setUseCustomVideos(enabled: boolean): void {
+    this.useVideos = enabled;
+    void this.applyResolvedMode();
+  }
+
+  setVrmModelUrl(url: string | null): void {
+    if (this.vrmModelUrl !== url) {
+      this.vrmLoadFailedUrl = null;
+    }
+    this.vrmModelUrl = url;
+    void this.applyResolvedMode();
+  }
+
+  setPreferredMode(mode: AvatarRenderMode): void {
+    this.preferredMode = mode;
+    void this.applyResolvedMode();
+  }
+
+  setActive(active: boolean): void {
+    this.stageActive = active;
+    if (this.threeScene) {
+      const shouldRun3D =
+        active && (this.activeMode === "3d-builtin" || this.activeMode === "3d-vrm");
+      this.threeScene.setActive(shouldRun3D);
+    }
+  }
+
+  bindAudioSource(audioContext: AudioContext, sourceNode: AudioNode): void {
+    this.threeScene?.bindAudioSource(audioContext, sourceNode);
+  }
+
+  setState(state: AvatarState, customLabel?: string): void {
+    this.state = state;
+    if (this.container) {
+      this.container.dataset.state = state;
+    }
+    this.threeScene?.setState(state);
+
+    const label = customLabel || AVATAR_STATE_LABELS[state];
+    if (this.onStateChange) {
+      this.onStateChange(label, state);
+    }
+
+    if (this.activeMode === "video" && this.videoIdle && this.videoTalk) {
+      this.syncVideoPlayback();
+    }
+  }
+
+  private resolveTargetMode(): ActiveAvatarMode {
+    const can3D = this.webglAvailable && this.threeScene !== null;
+    const hasUsableVrm =
+      can3D && Boolean(this.vrmModelUrl) && this.vrmLoadFailedUrl !== this.vrmModelUrl;
+
+    switch (this.preferredMode) {
+      case "svg":
+        return "svg";
+      case "video":
+        if (this.useVideos) return "video";
+        return can3D ? "3d-builtin" : "svg";
+      case "3d-vrm":
+        if (hasUsableVrm) return "3d-vrm";
+        if (can3D) return "3d-builtin";
+        return this.useVideos ? "video" : "svg";
+      case "3d-builtin":
+        if (can3D) return "3d-builtin";
+        return this.useVideos ? "video" : "svg";
+      case "auto":
+      default:
+        if (hasUsableVrm) return "3d-vrm";
+        if (this.useVideos) return "video";
+        if (can3D) return "3d-builtin";
+        return "svg";
+    }
+  }
+
+  private async applyResolvedMode(): Promise<void> {
+    if (!this.container || !this.threeLayer || !this.videoIdle || !this.videoTalk || !this.svgWrap) {
+      return;
+    }
+
+    const token = ++this.modeApplyToken;
+    let resolved = this.resolveTargetMode();
+
+    if (resolved === "3d-vrm" && this.threeScene && this.vrmModelUrl) {
+      try {
+        await this.threeScene.useVrm(this.vrmModelUrl);
+      } catch {
+        this.vrmLoadFailedUrl = this.vrmModelUrl;
+        resolved = this.resolveTargetMode();
+      }
+      if (token !== this.modeApplyToken) return;
+    }
+
+    if (resolved === "3d-builtin" && this.threeScene) {
+      this.threeScene.useBuiltIn();
+    }
+
+    this.activeMode = resolved;
+    this.container.dataset.avatarMode = resolved;
+
+    const show3D = resolved === "3d-builtin" || resolved === "3d-vrm";
+    const showVideo = resolved === "video";
+    const showSvg = resolved === "svg";
+
+    this.threeLayer.hidden = !show3D;
+    this.svgWrap.hidden = !showSvg;
+
+    if (showVideo) {
+      if (!this.videoIdle.src) this.videoIdle.src = "/videos/idle.mp4";
+      if (!this.videoTalk.src) this.videoTalk.src = "/videos/talk.mp4";
+      this.syncVideoPlayback();
+    } else {
+      this.videoIdle.pause();
+      this.videoTalk.pause();
+      this.videoIdle.hidden = true;
+      this.videoTalk.hidden = true;
+    }
+
+    if (this.threeScene) {
+      this.threeScene.setActive(this.stageActive && show3D);
+    }
+
+    if (this.onModeChange) {
+      this.onModeChange(resolved);
+    }
+  }
+
+  private syncVideoPlayback(): void {
+    if (!this.videoIdle || !this.videoTalk) return;
+    if (this.state === "speaking") {
+      this.videoIdle.hidden = true;
+      this.videoTalk.hidden = false;
+      this.videoTalk.play().catch(() => {});
+    } else {
+      this.videoTalk.hidden = true;
+      this.videoIdle.hidden = false;
+      this.videoIdle.play().catch(() => {});
+    }
+  }
+
+  private disposeThreeOnly(): void {
+    if (this.threeScene) {
+      this.threeScene.dispose();
+      this.threeScene = null;
+    }
+  }
+
+  dispose(): void {
+    this.modeApplyToken += 1;
+    this.disposeThreeOnly();
+    if (this.container) {
+      this.container.replaceChildren();
+    }
+    this.container = null;
+    this.threeLayer = null;
+    this.videoIdle = null;
+    this.videoTalk = null;
+    this.svgWrap = null;
   }
 }

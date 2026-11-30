@@ -58,6 +58,7 @@ def on_startup() -> None:
     db.init_db()
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+    config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     audio.cleanup_audio_cache()
 
 
@@ -198,6 +199,14 @@ def auth_me(mf_session: str | None = Cookie(default=None)) -> dict[str, Any]:
 
 
 # --- Health & Environment ---
+def _resolve_vrm_model() -> Path | None:
+    preferred = config.MODELS_DIR / "avatar.vrm"
+    if preferred.is_file():
+        return preferred
+    candidates = sorted(p for p in config.MODELS_DIR.glob("*.vrm") if p.is_file())
+    return candidates[0] if candidates else None
+
+
 @app.get("/api/health", dependencies=[Depends(auth.require_auth)])
 def health() -> dict[str, Any]:
     ollama_status = agents.check_ollama()
@@ -205,6 +214,7 @@ def health() -> dict[str, Any]:
     has_videos = (config.VIDEOS_DIR / "idle.mp4").is_file() and (
         config.VIDEOS_DIR / "talk.mp4"
     ).is_file()
+    vrm_file = _resolve_vrm_model()
     return {
         "ollama": ollama_status,
         "voicevox": voicevox_status,
@@ -213,6 +223,8 @@ def health() -> dict[str, Any]:
             "device": config.WHISPER_DEVICE,
         },
         "has_custom_videos": has_videos,
+        "has_vrm_model": vrm_file is not None,
+        "vrm_model_url": f"/models/{vrm_file.name}" if vrm_file else None,
         "models_config": config.load_models_config().get("agents", {}),
     }
 
@@ -882,9 +894,12 @@ async def ws_meeting(websocket: WebSocket, meeting_id: str) -> None:
         ws_manager.disconnect(meeting_id, websocket)
 
 
-# --- Static Videos & Built SPA ---
+# --- Static Videos, VRM Models & Built SPA ---
 config.VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/videos", StaticFiles(directory=str(config.VIDEOS_DIR)), name="videos")
+
+config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/models", StaticFiles(directory=str(config.MODELS_DIR)), name="models")
 
 if config.FRONTEND_DIST_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIST_DIR), html=True), name="spa")

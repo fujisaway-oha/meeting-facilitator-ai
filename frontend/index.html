@@ -213,54 +213,84 @@
         </div>
       </aside>
 
-      <!-- 左側余白：アジェンダ進行カード ＋ 直近の文字起こし（最新4件） -->
-      <div class="hud-left-column">
-        <section id="hudAgendaCard" class="hud-agenda-card" aria-label="アジェンダ進行状況" hidden>
-          <div class="agenda-card-header">
-            <div class="agenda-card-title-row">
-              <span class="agenda-card-label">🗓️ アジェンダ</span>
-              <span id="agendaStepBadge" class="agenda-step-badge">0 / 0</span>
+      <!-- 左右サイドHUDコンテナ（左：アジェンダ＋文字起こし / 右：ライブ議論付箋カード） -->
+      <div class="hud-side-columns">
+        <!-- 左側余白：アジェンダ進行カード ＋ 直近の文字起こし（最新4件） -->
+        <div class="hud-left-column">
+          <section id="hudAgendaCard" class="hud-agenda-card" aria-label="アジェンダ進行状況" hidden>
+            <div class="agenda-card-header">
+              <div class="agenda-card-title-row">
+                <span class="agenda-card-label">🗓️ アジェンダ</span>
+                <span id="agendaStepBadge" class="agenda-step-badge">0 / 0</span>
+              </div>
+              <div class="agenda-card-header-actions">
+                <label class="agenda-auto-toggle" for="autoFacilitateCheck">
+                  <input id="autoFacilitateCheck" type="checkbox" checked>
+                  <span>自動声かけ</span>
+                </label>
+                <button id="hudOpenAgendaBtn" type="button" class="hud-link-btn">一覧</button>
+              </div>
             </div>
-            <div class="agenda-card-header-actions">
-              <label class="agenda-auto-toggle" for="autoFacilitateCheck">
-                <input id="autoFacilitateCheck" type="checkbox" checked>
-                <span>自動声かけ</span>
-              </label>
-              <button id="hudOpenAgendaBtn" type="button" class="hud-link-btn">一覧</button>
+
+            <p id="agendaCurrentTitle" class="agenda-current-title">会議開始前</p>
+            <p id="agendaCurrentGoal" class="agenda-current-goal" hidden></p>
+
+            <progress id="agendaProgressBar" class="agenda-progress" max="100" value="0" aria-label="現在議題の経過時間"></progress>
+
+            <div class="agenda-time-row">
+              <span id="agendaTimeRemaining" class="agenda-time-value">待機中</span>
+              <span id="agendaTimeAllocated" class="agenda-time-meta"></span>
+            </div>
+
+            <div class="agenda-controls-row">
+              <button id="agendaStartBtn" type="button" class="btn-primary btn-agenda-start">
+                ▶ 会議を開始（アバター案内）
+              </button>
+              <div id="agendaRunningControls" class="agenda-running-controls" hidden>
+                <button id="agendaPauseBtn" type="button" class="btn-mini-dark">⏸ 一時停止</button>
+                <button id="agendaExtendBtn" type="button" class="btn-mini-dark">＋5分</button>
+                <button id="agendaNextBtn" type="button" class="btn-agenda-next">次へ ▶</button>
+              </div>
+            </div>
+
+            <p id="agendaNextPreview" class="agenda-next-preview" hidden></p>
+            <span id="agendaLiveStatus" class="visually-hidden" role="status" aria-live="polite"></span>
+          </section>
+
+          <aside class="hud-left-transcript" aria-label="直近の会話文字起こし">
+            <div class="recent-transcript-header">
+              <span>💬 直近の会話文字起こし</span>
+              <button id="inlineOpenLogBtn" type="button" class="hud-link-btn">全文ログ</button>
+            </div>
+            <ol id="recentTranscriptList" class="recent-transcript-list"></ol>
+          </aside>
+        </div>
+
+        <!-- 右側余白：議論を活性化するライブ付箋ボード -->
+        <aside id="hudRightColumn" class="hud-right-column" aria-label="ライブ議論ハイライト">
+          <section class="hud-live-card live-card-decisions" aria-label="決まったこと">
+            <div class="live-card-header">
+              <span class="live-card-title">✅ 決まったこと</span>
+              <span id="liveDecisionsCount" class="live-count-badge">0</span>
+            </div>
+            <ul id="liveDecisionsList" class="live-sticky-list"></ul>
+          </section>
+
+          <section class="hud-live-card live-card-undecided" aria-label="これから決めること">
+            <div class="live-card-header">
+              <span class="live-card-title">❓ これから決めること</span>
+              <span id="liveUndecidedCount" class="live-count-badge">0</span>
+            </div>
+            <ul id="liveUndecidedList" class="live-sticky-list"></ul>
+          </section>
+
+          <div class="hud-live-footer">
+            <span id="liveExtraCounts" class="live-extra-counts">要望 0 ・ 素材待ち 0</span>
+            <div class="live-footer-actions">
+              <button id="liveAddBoardBtn" type="button" class="hud-link-btn">＋ 付箋追加</button>
+              <button id="liveOpenBoardBtn" type="button" class="hud-link-btn">全件ボード →</button>
             </div>
           </div>
-
-          <p id="agendaCurrentTitle" class="agenda-current-title">会議開始前</p>
-          <p id="agendaCurrentGoal" class="agenda-current-goal" hidden></p>
-
-          <progress id="agendaProgressBar" class="agenda-progress" max="100" value="0" aria-label="現在議題の経過時間"></progress>
-
-          <div class="agenda-time-row">
-            <span id="agendaTimeRemaining" class="agenda-time-value">待機中</span>
-            <span id="agendaTimeAllocated" class="agenda-time-meta"></span>
-          </div>
-
-          <div class="agenda-controls-row">
-            <button id="agendaStartBtn" type="button" class="btn-primary btn-agenda-start">
-              ▶ 会議を開始（アバター案内）
-            </button>
-            <div id="agendaRunningControls" class="agenda-running-controls" hidden>
-              <button id="agendaPauseBtn" type="button" class="btn-mini-dark">⏸ 一時停止</button>
-              <button id="agendaExtendBtn" type="button" class="btn-mini-dark">＋5分</button>
-              <button id="agendaNextBtn" type="button" class="btn-agenda-next">次へ ▶</button>
-            </div>
-          </div>
-
-          <p id="agendaNextPreview" class="agenda-next-preview" hidden></p>
-          <span id="agendaLiveStatus" class="visually-hidden" role="status" aria-live="polite"></span>
-        </section>
-
-        <aside class="hud-left-transcript" aria-label="直近の会話文字起こし">
-          <div class="recent-transcript-header">
-            <span>💬 直近の会話文字起こし</span>
-            <button id="inlineOpenLogBtn" type="button" class="hud-link-btn">全文ログ</button>
-          </div>
-          <ol id="recentTranscriptList" class="recent-transcript-list"></ol>
         </aside>
       </div>
     </div>
@@ -439,6 +469,18 @@
         <label for="modelInput">使用LLMモデル名</label>
         <input id="modelInput" name="model" type="text" value="llama3.1:latest" list="modelList">
         <datalist id="modelList"></datalist>
+      </div>
+
+      <div class="form-group">
+        <label for="avatarModeSelect">アバター表示モード</label>
+        <select id="avatarModeSelect" name="avatar_mode">
+          <option value="auto">自動（VRM / 動画 / ビルトイン3D）</option>
+          <option value="3d-builtin">ビルトイン 3D アバター</option>
+          <option value="3d-vrm">VRM 3Dモデル（static/models/*.vrm）</option>
+          <option value="video">カスタム動画（static/videos/*.mp4）</option>
+          <option value="svg">軽量 2D SVG</option>
+        </select>
+        <span id="avatarModeStatus" class="field-hint">現在の表示: 準備中...</span>
       </div>
 
       <div class="drawer-footer-actions">
