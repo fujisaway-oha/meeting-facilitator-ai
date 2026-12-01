@@ -6,7 +6,7 @@ import time
 import urllib.request
 from typing import Any
 
-from backend import config, db
+from backend import config, db, personas
 
 
 def check_ollama() -> dict[str, Any]:
@@ -247,7 +247,9 @@ def _build_facilitator_trigger(
     agenda_state: dict[str, Any] | None,
     agenda_event: str,
     event_meta: dict[str, Any] | None,
+    facilitator_id: str | None = None,
 ) -> str:
+    persona = personas.get_persona(facilitator_id)
     meta = event_meta or {}
     state = agenda_state or {}
     current = meta.get("item") or state.get("current_item")
@@ -259,8 +261,10 @@ def _build_facilitator_trigger(
         total_mins = int(state.get("total_allocated_minutes", remaining_minutes))
         goal_note = f"（ゴール: {current.get('goal')}）" if current.get("goal") else ""
         return (
-            f"会議の開会宣言です。本日は全{total_cnt}議題、合計予定{total_mins}分です。"
-            f"第1議題「{current.get('title', '')}」（目安{current.get('allocated_minutes', 10)}分）{goal_note}の議論開始を明るく案内してください。"
+            f"会議の開会宣言と自己紹介です。冒頭で必ず自分が進行役（ファシリテーター）の「{persona.surname}」であることを挨拶・自己紹介し、"
+            f"論点整理や進行サポートが必要なときは「{persona.surname}さん」と呼びかけてほしいことも一言添えてください。"
+            f"続けて、本日は全{total_cnt}議題・合計予定{total_mins}分であることと、"
+            f"第1議題「{current.get('title', '')}」（目安{current.get('allocated_minutes', 10)}分）{goal_note}の議論開始を自然な流れで案内してください。"
         )
     if agenda_event == "warning" and current:
         rem_sec = max(1, int(current.get("remaining_seconds", 60)))
@@ -326,8 +330,10 @@ def run_facilitator(
     agenda_state: dict[str, Any] | None = None,
     agenda_event: str = "",
     event_meta: dict[str, Any] | None = None,
+    facilitator_id: str | None = None,
 ) -> dict[str, str]:
     plain = _plain_board(current_board)
+    persona = personas.get_persona(facilitator_id)
     if use_mock:
         return _mock_facilitator(
             plain,
@@ -336,17 +342,29 @@ def run_facilitator(
             agenda_state=agenda_state,
             agenda_event=agenda_event,
             event_meta=event_meta,
+            facilitator_id=persona.id,
         )
 
+    identity_prompt = personas.build_identity_prompt(persona.id)
+    length_rule = (
+        "3〜4文以内（180文字以内）"
+        if agenda_event == "start"
+        else "2〜3文以内（120文字以内）"
+    )
     system_prompt = (
-        "あなたは会議室のモニターから参加している『進行役（ファシリテーター）エージェント』です。"
+        f"{identity_prompt}\n"
         "spoken_message はVOICEVOXでそのまま音声読み上げされるため、"
-        "箇条書き記号やアスタリスク(*)を絶対に使わず、丁寧で自然な話し言葉で2〜3文以内（120文字以内）にしてください。\n"
+        f"箇条書き記号やアスタリスク(*)を絶対に使わず、丁寧で自然な話し言葉で{length_rule}にしてください。\n"
         "出力スキーマ:\n"
         '{"spoken_message":"音声で話す進行コメント","next_focus":"次に決めるべき短い論点見出し(30文字以内)"}'
     )
     trigger = _build_facilitator_trigger(
-        remaining_minutes, question, agenda_state, agenda_event, event_meta
+        remaining_minutes,
+        question,
+        agenda_state,
+        agenda_event,
+        event_meta,
+        facilitator_id=persona.id,
     )
     user_prompt = (
         f"【アジェンダ】\n{_format_agenda_context(agenda, agenda_state)}\n\n"
@@ -400,22 +418,30 @@ def run_voice_turn(
     model_override: str | None = None,
     use_mock: bool = False,
     agenda_state: dict[str, Any] | None = None,
+    facilitator_id: str | None = None,
 ) -> dict[str, Any]:
     """音声で話しかけられた際、必要なら議事ボードも更新しつつ自然な音声返答を返す。"""
     plain = _plain_board(current_board)
+    persona = personas.get_persona(facilitator_id)
     if use_mock:
         return _mock_voice_turn(
-            user_text, utterances, plain, remaining_minutes, agenda_state=agenda_state
+            user_text,
+            utterances,
+            plain,
+            remaining_minutes,
+            agenda_state=agenda_state,
+            facilitator_id=persona.id,
         )
 
+    identity_prompt = personas.build_identity_prompt(persona.id)
     system_prompt = (
-        "あなたは会議室のモニターにいる『AIファシリテーター』です。"
-        "参加者から声で話しかけられました。相手の発言意図に応じて action を判定し、自然な話し言葉で返答してください。\n"
+        f"{identity_prompt}\n"
+        "参加者からあなた（ファシリテーター）宛てに声で話しかけられました。相手の発言意図に応じて action を判定し、自然な話し言葉で返答してください。\n"
         "- 会議を終了・締める・全体まとめを求められた場合: action を \"summarize\" にする\n"
         "- アジェンダの開始（会議を始める）を求められた場合: action を \"start_agenda\" にする\n"
         "- 次の議題へ進むよう求められた場合: action を \"next_agenda\" にする\n"
         "- 現在の議題の時間延長を求められた場合: action を \"extend_agenda\" にし、extend_minutes に分数(整数、標準5)を入れる\n"
-        "- 進行・話題振り・質問・雑談などボード記録不要の呼びかけの場合: action を \"facilitate\" にする\n"
+        "- 進行・論点整理・質問への回答・自己紹介・話題振り・雑談などボード記録不要の呼びかけの場合: action を \"facilitate\" にする\n"
         "- 会議の決定事項・要望・素材予定・未決課題の発言が含まれる場合: action を \"record_and_reply\" にする\n"
         "spoken_message はVOICEVOXで音声合成されるため、箇条書き記号やアスタリスク(*)は使わず、"
         "自然な話し言葉で2〜3文以内（120文字以内）にしてください。\n"
@@ -477,15 +503,19 @@ def run_summarizer(
     model_override: str | None = None,
     use_mock: bool = False,
     agenda_state: dict[str, Any] | None = None,
+    facilitator_id: str | None = None,
 ) -> dict[str, Any]:
     plain = _plain_board(current_board)
+    persona = personas.get_persona(facilitator_id)
     if use_mock:
-        closing, actions = _mock_summarizer(plain)
+        closing, actions = _mock_summarizer(plain, facilitator_id=persona.id)
         used_model = "mock"
     else:
+        identity_prompt = personas.build_identity_prompt(persona.id)
         system_prompt = (
-            "あなたは会議の『まとめ役エージェント』です。spoken_closing は音声合成で読み上げるため、"
-            "記号を使わず3文以内の自然な話し言葉にしてください。\n"
+            f"{identity_prompt}\n"
+            "あなたは会議の『まとめ役エージェント』として締めのコメントとネクストアクションを作成します。"
+            "spoken_closing は音声合成で読み上げるため、記号を使わず3文以内の自然な話し言葉にしてください。\n"
             "出力スキーマ:\n"
             '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当/対象】やること（期限目安）"]}'
         )
@@ -601,6 +631,9 @@ def _is_non_board_utterance(text: str, speaker: str = "") -> bool:
     if any(k in t for k in greeting_markers) and len(t) <= 25:
         return True
 
+    if personas.is_identity_question(t):
+        return True
+
     return False
 
 
@@ -631,12 +664,21 @@ def _mock_facilitator(
     agenda_state: dict[str, Any] | None = None,
     agenda_event: str = "",
     event_meta: dict[str, Any] | None = None,
+    facilitator_id: str | None = None,
 ) -> dict[str, str]:
+    persona = personas.get_persona(facilitator_id)
     state = agenda_state or {}
     meta = event_meta or {}
     current = meta.get("item") or state.get("current_item")
     prev_item = meta.get("previous_item")
     next_item = state.get("next_item")
+
+    if question.strip() and personas.is_identity_question(question):
+        return {
+            "spoken_message": f"進行を担当している{persona.surname}です。会議の論点整理やタイムキープをお手伝いしますね。",
+            "next_focus": f"担当ファシリテーター：{persona.surname}",
+            "model": "mock",
+        }
 
     if agenda_event == "start" and current:
         total_cnt = int(state.get("total_count", 1))
@@ -645,7 +687,10 @@ def _mock_facilitator(
         alloc = int(current.get("allocated_minutes", 10))
         goal = str(current.get("goal", "")).strip()
         goal_part = f"ゴールは{goal}です。" if goal else ""
-        msg = f"本日の会議を始めます。全{total_cnt}議題、合計{total_mins}分の予定です。まずは{title}を{alloc}分で進めましょう。{goal_part}"
+        msg = (
+            f"こんにちは、本日進行を担当する{persona.surname}です。ご用の際は「{persona.surname}さん」と声をかけてくださいね。"
+            f"本日は全{total_cnt}議題、合計{total_mins}分の予定です。まずは{title}を{alloc}分で進めましょう。{goal_part}"
+        )
         return {"spoken_message": msg, "next_focus": f"議題1：{title}"[:30], "model": "mock"}
 
     if agenda_event == "warning" and current:
@@ -709,9 +754,14 @@ def _mock_facilitator(
     return {"spoken_message": msg, "next_focus": focus, "model": "mock"}
 
 
-def _mock_summarizer(board: dict[str, list[str]]) -> tuple[str, list[str]]:
+def _mock_summarizer(
+    board: dict[str, list[str]],
+    facilitator_id: str | None = None,
+) -> tuple[str, list[str]]:
+    persona = personas.get_persona(facilitator_id)
     closing = (
-        f"本日の打ち合わせお疲れ様でした。決定事項{len(board.get('decisions', []))}件、"
+        f"本日の打ち合わせお疲れ様でした。進行を担当した{persona.surname}です。"
+        f"決定事項{len(board.get('decisions', []))}件、"
         f"ご要望{len(board.get('requests', []))}件、次回へ引き継ぐ確認事項・素材待ちは"
         f"{len(board.get('waiting_materials', [])) + len(board.get('undecided', []))}件です。"
     )
@@ -729,7 +779,9 @@ def _mock_voice_turn(
     base_board: dict[str, list[str]],
     remaining: int,
     agenda_state: dict[str, Any] | None = None,
+    facilitator_id: str | None = None,
 ) -> dict[str, Any]:
+    persona = personas.get_persona(facilitator_id)
     t = user_text.strip()
     if is_close_meeting_request(t):
         return {
@@ -751,6 +803,15 @@ def _mock_voice_turn(
             "model": "mock",
         }
 
+    if personas.is_identity_question(t):
+        return {
+            "action": "facilitate",
+            "board": base_board,
+            "spoken_message": f"はい、進行を担当している{persona.surname}です。論点の整理や記録をお手伝いしますので、いつでも声をかけてくださいね。",
+            "next_focus": f"担当ファシリテーター：{persona.surname}",
+            "model": "mock",
+        }
+
     is_greeting = any(k in t for k in ("こんにちは", "おはよう", "こんばんは", "よろしく", "聞こえ", "テスト"))
     is_facilitation = any(k in t for k in ("進めて", "進行", "振って", "ファシリ", "走りテータ", "アジェンダ"))
     is_question = any(k in t for k in ("教えて", "何があ", "どうなっ", "整理して", "状況", "？", "?"))
@@ -759,7 +820,7 @@ def _mock_voice_turn(
         return {
             "action": "facilitate",
             "board": base_board,
-            "spoken_message": "こんにちは！しっかり聞こえていますよ。本日の打ち合わせの進行と記録を担当しますので、何でも話しかけてくださいね。",
+            "spoken_message": f"こんにちは、{persona.surname}です！しっかり聞こえていますよ。本日の打ち合わせの進行と記録を担当しますので、何でも話しかけてくださいね。",
             "next_focus": "議題の確認・ヒアリング開始",
             "model": "mock",
         }
@@ -800,7 +861,13 @@ def _mock_voice_turn(
                 else "現在、素材待ちの項目はありません。"
             )
         else:
-            res = _mock_facilitator(base_board, remaining, t, agenda_state=agenda_state)
+            res = _mock_facilitator(
+                base_board,
+                remaining,
+                t,
+                agenda_state=agenda_state,
+                facilitator_id=persona.id,
+            )
             msg = res["spoken_message"]
         return {
             "action": "facilitate",

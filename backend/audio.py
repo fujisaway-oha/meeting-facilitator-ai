@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import tempfile
 import time
@@ -9,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backend import config
+from backend import config, personas
 
 _whisper_instance: Any = None
 
@@ -25,13 +26,23 @@ def check_voicevox() -> dict[str, Any]:
         return {"connected": False, "reason": str(exc)}
 
 
-def synthesize_voicevox(text: str) -> str | None:
+def synthesize_voicevox(text: str, cache_key: str | None = None) -> str | None:
     """VOICEVOX Engineで音声合成し、保存したWAVファイル名を返す（未接続時はNoneを返してブラウザ音声へフォールバック）。"""
     cleaned = text.strip()
     if not cleaned:
         return None
 
     speaker = config.VOICEVOX_SPEAKER_ID
+    cache_dir = config.DATA_DIR / "audio_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    cached_filename: str | None = None
+    if cache_key:
+        digest = hashlib.sha256(f"{speaker}:{cache_key}:{cleaned}".encode("utf-8")).hexdigest()[:24]
+        cached_filename = f"cached_{digest}.wav"
+        if (cache_dir / cached_filename).is_file():
+            return cached_filename
+
     query_params = urllib.parse.urlencode({"text": cleaned, "speaker": speaker})
     query_url = f"{config.VOICEVOX_BASE_URL}/audio_query?{query_params}"
     synth_url = f"{config.VOICEVOX_BASE_URL}/synthesis?speaker={speaker}"
@@ -50,9 +61,7 @@ def synthesize_voicevox(text: str) -> str | None:
         with urllib.request.urlopen(s_req, timeout=30.0) as s_res:
             wav_bytes = s_res.read()
 
-        cache_dir = config.DATA_DIR / "audio_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{uuid.uuid4().hex}.wav"
+        filename = cached_filename or f"{uuid.uuid4().hex}.wav"
         (cache_dir / filename).write_bytes(wav_bytes)
         return filename
     except Exception:
@@ -92,7 +101,11 @@ def _get_whisper_model() -> Any:
     return _whisper_instance
 
 
-def transcribe_audio_bytes(raw_bytes: bytes, filename_hint: str = "audio.webm") -> str:
+def transcribe_audio_bytes(
+    raw_bytes: bytes,
+    filename_hint: str = "audio.webm",
+    facilitator_id: str | None = None,
+) -> str:
     """ブラウザ録音データ（WebM/MP4/WAV等）をffmpegで16kHz WAVに正規化し、faster-whisper + VADで文字起こしする。"""
     suffix = Path(filename_hint).suffix or ".webm"
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -121,7 +134,7 @@ def transcribe_audio_bytes(raw_bytes: bytes, filename_hint: str = "audio.webm") 
         segments, _ = model.transcribe(
             str(wav_path),
             language="ja",
-            initial_prompt="Web制作の打ち合わせ会議。ファシリテーター、議事録、アジェンダ、決定事項、クライアント要望、素材待ち、未決定事項、本日のまとめ、会議を締めてください。",
+            initial_prompt=personas.build_whisper_initial_prompt(facilitator_id),
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400},
         )
