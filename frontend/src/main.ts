@@ -21,13 +21,9 @@ const ECHO_TAIL_GUARD_MS = 300;
 const RECENT_HUD_COUNT = 4;
 const AVATAR_MODE_STORAGE_KEY = "meeting_ai_avatar_mode";
 const ANNOUNCER_PRESET_STORAGE_KEY = "meeting_ai_announcer_preset";
+const RESPONSE_MODE_STORAGE_KEY = "meeting_ai_response_mode";
 
-const SAMPLES = [
-  { speaker: "クライアント", text: "スマホ表示のとき、画面下部に予約ボタンを固定したいです。" },
-  { speaker: "クライアント", text: "トップページのメイン写真は来週金曜までに弊社から支給します。" },
-  { speaker: "クライアント", text: "お問い合わせフォームで電話番号を必須にするかは社内で確認後に連絡します。" },
-  { speaker: "制作担当", text: "初回公開日は来月20日で進めましょう。こちらは合意・決定ですね。" },
-];
+type VoiceResponseMode = "name_only" | "name_or_request" | "always";
 
 function $<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -53,6 +49,7 @@ let playbackAudioCtx: AudioContext | null = null;
 let activePlaybackAudio: HTMLAudioElement | null = null;
 let activePlaybackSource: MediaElementAudioSourceNode | null = null;
 let currentAnnouncerPreset: AnnouncerPresetId = "hinata";
+let currentResponseMode: VoiceResponseMode = "name_only";
 
 let ollamaConnected = false;
 let soundEnabled = true;
@@ -60,6 +57,7 @@ let echoGateActive = false;
 let avatarMounted = false;
 let hasStartedDialogue = false;
 let localVoiceActionInFlight = false;
+let voiceTalkManualStop = false;
 
 let lobbyMeetings: MeetingSummaryInfo[] = [];
 let lobbyStatusFilter: "all" | "active" | "completed" = "all";
@@ -83,7 +81,6 @@ let currentSocket: WebSocket | null = null;
 let mediaRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
 let voiceTalkRecorder: MediaRecorder | null = null;
-let sampleIdx = 0;
 
 function createDefaultAgendaDraft(): AgendaItemInput[] {
   return [
@@ -100,6 +97,38 @@ function emptyBoard(): BoardMap {
     waiting_materials: [],
     undecided: [],
   };
+}
+
+function getCurrentAnnouncerInfo() {
+  return ANNOUNCER_PRESETS.find((p) => p.id === currentAnnouncerPreset) ?? ANNOUNCER_PRESETS[0];
+}
+
+function buildDefaultVoiceHint(): string {
+  const announcer = getCurrentAnnouncerInfo();
+  if (currentResponseMode === "always") {
+    return "下の「声でAIと話す」から話しかけると、声で返事します（話し終えると自動送信）";
+  }
+  return `通常会話は裏で議事ボードへ記録し、「${announcer.surname}さん、〜」と呼びかけると論点整理して音声回答します`;
+}
+
+function updateResponseModeHint(): void {
+  const announcer = getCurrentAnnouncerInfo();
+  const modeHint = document.getElementById("responseModeHint");
+  if (modeHint) {
+    if (currentResponseMode === "name_only") {
+      modeHint.textContent = `「${announcer.surname}さん、〜」など名前で呼びかけた時だけ論点整理・音声回答します`;
+    } else if (currentResponseMode === "name_or_request") {
+      modeHint.textContent = `「${announcer.surname}さん」呼びかけ、または「論点整理して」等の直接依頼時に音声回答します`;
+    } else {
+      modeHint.textContent = "すべての発話に対してAIファシリテーターが音声回答します";
+    }
+  }
+  if (!hasStartedDialogue && !isCurrentMeetingCompleted()) {
+    const hint = document.getElementById("voiceTalkHint");
+    if (hint) {
+      hint.textContent = buildDefaultVoiceHint();
+    }
+  }
 }
 
 function isCurrentMeetingCompleted(): boolean {
@@ -215,7 +244,6 @@ function setEchoGate(active: boolean): void {
   echoGateActive = active;
   const recordBtn = $<HTMLButtonElement>("recordBtn");
   const voiceTalkBtn = $<HTMLButtonElement>("voiceTalkBtn");
-  const gateStatus = $<HTMLParagraphElement>("echoGateStatus");
   const completed = isCurrentMeetingCompleted();
 
   if (active) {
@@ -227,13 +255,9 @@ function setEchoGate(active: boolean): void {
     }
     recordBtn.disabled = true;
     voiceTalkBtn.disabled = true;
-    gateStatus.textContent = "🔇 AI発話中（自己音声エコー抑止ゲート作動中）";
   } else {
     recordBtn.disabled = completed;
     voiceTalkBtn.disabled = completed;
-    gateStatus.textContent = completed
-      ? "🔒 完了済み会議（閲覧専用）"
-      : "待機中（マイク入力可能）";
   }
 }
 
@@ -249,14 +273,12 @@ function applyMeetingEditableState(): void {
     "summarizeBtn",
     "openAddBoardItemBtn",
     "liveAddBoardBtn",
-    "addUtteranceBtn",
-    "sampleUtteranceBtn",
-    "askBtn",
     "agendaStartBtn",
     "agendaPauseBtn",
     "agendaExtendBtn",
     "agendaNextBtn",
     "autoFacilitateCheck",
+    "replayGreetingBtn",
   ];
 
   for (const id of lockControls) {
@@ -269,12 +291,6 @@ function applyMeetingEditableState(): void {
   if (completed) {
     $<HTMLInputElement>("continuousTalkCheck").checked = false;
   }
-
-  $<HTMLParagraphElement>("echoGateStatus").textContent = completed
-    ? "🔒 完了済み会議（閲覧専用）"
-    : echoGateActive
-      ? "🔇 AI発話中（自己音声エコー抑止ゲート作動中）"
-      : "待機中（マイク入力可能）";
 
   updateHintVisibility("idle");
   renderBoard(currentBoard);
@@ -300,12 +316,19 @@ function stopActiveFacilitatorPlayback(): void {
   }
 }
 
+function setSubtitleText(text: string): void {
+  const el = $<HTMLParagraphElement>("subtitleText");
+  const trimmed = text.trim();
+  el.textContent = trimmed;
+  el.hidden = !trimmed;
+}
+
 async function playFacilitatorVoice(
   text: string,
   audioUrl: string | null,
   onComplete?: () => void,
 ): Promise<void> {
-  $<HTMLParagraphElement>("subtitleText").textContent = text;
+  setSubtitleText(text);
   if (!soundEnabled) {
     avatar.setState("idle");
     if (onComplete) onComplete();
@@ -357,8 +380,17 @@ async function playFacilitatorVoice(
       audioEl.onerror = releaseGateAfterTail;
       await audioEl.play();
       return;
-    } catch {
+    } catch (err) {
       stopActiveFacilitatorPlayback();
+      const errName = (err as { name?: string } | null)?.name;
+      if (errName === "NotAllowedError") {
+        showToast(
+          "ブラウザの自動再生制限で音声がブロックされました。設定の「自己紹介を再生」または画面操作後に再生できます。",
+          "info",
+        );
+        releaseGateAfterTail();
+        return;
+      }
       // VOICEVOX再生失敗時はブラウザ標準音声へフォールバック
     }
   }
@@ -367,8 +399,14 @@ async function playFacilitatorVoice(
     window.speechSynthesis.cancel();
     const uttr = new SpeechSynthesisUtterance(text);
     uttr.lang = "ja-JP";
-    uttr.onend = releaseGateAfterTail;
-    uttr.onerror = releaseGateAfterTail;
+    const fallbackTimeoutMs = Math.max(8000, text.length * 320);
+    const safetyTimer = window.setTimeout(releaseGateAfterTail, fallbackTimeoutMs);
+    const finishSpeech = () => {
+      window.clearTimeout(safetyTimer);
+      releaseGateAfterTail();
+    };
+    uttr.onend = finishSpeech;
+    uttr.onerror = finishSpeech;
     window.speechSynthesis.speak(uttr);
   } else {
     releaseGateAfterTail();
@@ -383,7 +421,6 @@ function openBoardItemModal(item?: BoardItem): void {
   const titleEl = $<HTMLHeadingElement>("addBoardDialogTitle");
   const catSelect = $<HTMLSelectElement>("manualCategory");
   const contentInput = $<HTMLInputElement>("manualContent");
-  const lockCheck = $<HTMLInputElement>("manualLockCheck");
   const submitBtn = $<HTMLButtonElement>("submitBoardItemBtn");
 
   if (item) {
@@ -391,44 +428,16 @@ function openBoardItemModal(item?: BoardItem): void {
     titleEl.textContent = "議事ボード項目の編集";
     catSelect.value = item.category;
     contentInput.value = item.content;
-    lockCheck.checked = item.is_locked;
-    submitBtn.textContent = "💾 更新を保存";
+    submitBtn.textContent = "更新を保存";
   } else {
     editingBoardItemId = null;
     titleEl.textContent = "議事ボードへの手動追加";
     catSelect.value = "decisions";
     contentInput.value = "";
-    lockCheck.checked = true;
-    submitBtn.textContent = "🔒 ロック付きで追加";
+    submitBtn.textContent = "追加する";
   }
   $<HTMLDialogElement>("addBoardDialog").showModal();
   contentInput.focus();
-}
-
-async function toggleBoardItemLock(item: BoardItem): Promise<void> {
-  if (!currentMeetingId || isCurrentMeetingCompleted()) return;
-  try {
-    const res = await apiJson<{ board: BoardMap }>(
-      `/api/meetings/${currentMeetingId}/board-items`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({
-          item_id: item.id,
-          category: item.category,
-          content: item.content,
-          is_locked: !item.is_locked,
-        }),
-      },
-    );
-    currentBoard = res.board;
-    renderBoard(currentBoard);
-    showToast(
-      !item.is_locked ? "項目を保護ロックしました。" : "項目の保護ロックを解除しました。",
-      "info",
-    );
-  } catch (err) {
-    showToast((err as Error).message, "error");
-  }
 }
 
 async function deleteBoardItem(item: BoardItem): Promise<void> {
@@ -472,28 +481,12 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
       badge.textContent = "前回引継";
       body.appendChild(badge);
     }
-    if (item.is_locked) {
-      const lockBadge = document.createElement("span");
-      lockBadge.className = "item-tag";
-      lockBadge.textContent = "🔒保護";
-      body.appendChild(lockBadge);
-    }
     body.appendChild(document.createTextNode(item.content));
     li.appendChild(body);
 
     if (!completed) {
       const actions = document.createElement("div");
       actions.className = "board-item-actions";
-
-      const lockBtn = document.createElement("button");
-      lockBtn.type = "button";
-      lockBtn.className = "btn-item-action";
-      lockBtn.textContent = item.is_locked ? "🔓" : "🔒";
-      lockBtn.setAttribute(
-        "aria-label",
-        item.is_locked ? `${item.content} の保護を解除` : `${item.content} を保護ロック`,
-      );
-      lockBtn.addEventListener("click", () => toggleBoardItemLock(item));
 
       const editBtn = document.createElement("button");
       editBtn.type = "button";
@@ -509,7 +502,7 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
       delBtn.setAttribute("aria-label", `${item.content} を削除`);
       delBtn.addEventListener("click", () => deleteBoardItem(item));
 
-      actions.append(lockBtn, editBtn, delBtn);
+      actions.append(editBtn, delBtn);
       li.appendChild(actions);
     }
 
@@ -539,12 +532,7 @@ function renderLiveStickyList(
   for (const item of visible) {
     const li = document.createElement("li");
     li.className = "live-sticky-item";
-    if (item.is_locked) {
-      const tag = document.createElement("span");
-      tag.className = "live-sticky-tag";
-      tag.textContent = "🔒";
-      li.appendChild(tag);
-    } else if (item.carried_over) {
+    if (item.carried_over) {
       const tag = document.createElement("span");
       tag.className = "live-sticky-tag";
       tag.textContent = "引継";
@@ -581,22 +569,6 @@ function renderBoard(board: BoardMap): void {
   if (liveExtra) {
     liveExtra.textContent = `要望 ${board.requests.length} ・ 素材待ち ${board.waiting_materials.length}`;
   }
-
-  $<HTMLSpanElement>("boardCountsText").textContent =
-    `決${board.decisions.length}・要${board.requests.length}・素${board.waiting_materials.length}・未${board.undecided.length}`;
-
-  if (board.undecided.length > 0) {
-    $<HTMLElement>("nextFocusText").textContent =
-      `未決定 ${board.undecided.length}件：${board.undecided[0].content}`;
-  } else if (board.waiting_materials.length > 0) {
-    $<HTMLElement>("nextFocusText").textContent =
-      `素材待ち ${board.waiting_materials.length}件：${board.waiting_materials[0].content}`;
-  } else if (currentAgendaState?.current_item) {
-    $<HTMLElement>("nextFocusText").textContent =
-      `進行中：${currentAgendaState.current_item.title}`;
-  } else {
-    $<HTMLElement>("nextFocusText").textContent = "発言を聞き取りながら論点を整理します";
-  }
 }
 
 function renderUtterances(utterances: Utterance[]): void {
@@ -622,7 +594,7 @@ function renderUtterances(utterances: Utterance[]): void {
   if (utterances.length === 0) {
     const li = document.createElement("li");
     li.className = "empty-hint";
-    li.textContent = "音声録音またはテキスト入力で発言を記録します";
+    li.textContent = "音声で発言すると、ここに会話の全文ログが記録されます";
     fullOl.appendChild(li);
     return;
   }
@@ -726,10 +698,7 @@ function connectMeetingSocket(meetingId: string): void {
         avatar.setState(msg.data.state);
       } else if (msg.event === "facilitator.speak" && msg.data && !localVoiceActionInFlight) {
         if (msg.data.spoken_message) {
-          $<HTMLParagraphElement>("subtitleText").textContent = String(msg.data.spoken_message);
-        }
-        if (msg.data.next_focus) {
-          $<HTMLElement>("nextFocusText").textContent = String(msg.data.next_focus);
+          setSubtitleText(String(msg.data.spoken_message));
         }
         if (msg.data.agenda_state) {
           applyAgendaState(msg.data.agenda_state as AgendaState);
@@ -780,17 +749,6 @@ async function refreshHealth(): Promise<void> {
       el.textContent = vvText;
     }
   }
-
-  $<HTMLSpanElement>("ollamaDot").className = ollamaConnected
-    ? "health-dot dot-ok"
-    : "health-dot dot-warn";
-  $<HTMLSpanElement>("voicevoxDot").className = h.voicevox.connected
-    ? "health-dot dot-ok"
-    : "health-dot dot-warn";
-  $<HTMLSpanElement>("stageHealthDots").setAttribute(
-    "aria-label",
-    `${ollamaText} / ${vvText}`,
-  );
 
   const dl = $<HTMLDataListElement>("modelList");
   dl.replaceChildren();
@@ -1514,6 +1472,9 @@ async function runAgendaCommand(
     hasStartedDialogue = true;
     localVoiceActionInFlight = true;
     avatar.setState("thinking");
+    if (endpoint === "start") {
+      $<HTMLButtonElement>("agendaStartBtn").disabled = true;
+    }
   }
   try {
     const res = await apiJson<{
@@ -1530,14 +1491,15 @@ async function runAgendaCommand(
           ? {
               model: $<HTMLInputElement>("modelInput").value.trim(),
               use_mock: shouldUseMock(),
+              facilitator_id: currentAnnouncerPreset,
             }
           : {}),
       }),
     });
 
     applyAgendaState(res.agenda_state);
-    if (res.next_focus) {
-      $<HTMLElement>("nextFocusText").textContent = res.next_focus;
+    if (endpoint === "start") {
+      $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingCompleted();
     }
     if (endpoint === "pause-toggle") {
       showToast(res.is_paused ? "アジェンダタイマーを一時停止しました。" : "アジェンダタイマーを再開しました。", "info");
@@ -1557,6 +1519,9 @@ async function runAgendaCommand(
     if (shouldSpeak) {
       localVoiceActionInFlight = false;
       avatar.setState("idle");
+      if (endpoint === "start") {
+        $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingCompleted();
+      }
     }
     showToast((err as Error).message, "error");
   }
@@ -1588,6 +1553,7 @@ async function dispatchAutoAgendaNotify(
         event_type: eventType,
         model: $<HTMLInputElement>("modelInput").value.trim(),
         use_mock: shouldUseMock(),
+        facilitator_id: currentAnnouncerPreset,
       }),
     });
 
@@ -1599,9 +1565,6 @@ async function dispatchAutoAgendaNotify(
       return;
     }
 
-    if (res.next_focus) {
-      $<HTMLElement>("nextFocusText").textContent = res.next_focus;
-    }
     const liveStatus = document.getElementById("agendaLiveStatus");
     if (liveStatus) {
       liveStatus.textContent =
@@ -1751,6 +1714,31 @@ async function selectMeeting(meetingId: string): Promise<void> {
   connectMeetingSocket(meetingId);
 }
 
+async function speakStartupGreeting(meetingId: string): Promise<void> {
+  if (!meetingId || isCurrentMeetingCompleted() || currentMeetingId !== meetingId) return;
+  localVoiceActionInFlight = true;
+  try {
+    const res = await apiJson<{
+      skipped?: boolean;
+      spoken_message?: string;
+      audio_url?: string | null;
+    }>(`/api/meetings/${meetingId}/greet`, {
+      method: "POST",
+      body: JSON.stringify({ facilitator_id: currentAnnouncerPreset }),
+    });
+    if (res.skipped || !res.spoken_message || currentMeetingId !== meetingId) {
+      localVoiceActionInFlight = false;
+      return;
+    }
+    await playFacilitatorVoice(res.spoken_message, res.audio_url || null, () => {
+      localVoiceActionInFlight = false;
+    });
+  } catch {
+    localVoiceActionInFlight = false;
+    avatar.setState("idle");
+  }
+}
+
 async function enterMeetingStage(meetingId: string): Promise<void> {
   hasStartedDialogue = false;
   $<HTMLElement>("authView").hidden = true;
@@ -1765,14 +1753,13 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
   await refreshHealth();
   await selectMeeting(meetingId);
 
-  const announcerInfo =
-    ANNOUNCER_PRESETS.find((p) => p.id === currentAnnouncerPreset) ?? ANNOUNCER_PRESETS[0];
-
   $<HTMLParagraphElement>("userHeardText").hidden = true;
-  $<HTMLParagraphElement>("subtitleText").textContent =
+  setSubtitleText(
     currentMeeting?.status === "completed"
       ? "この会議は完了済みです。右のボード・ログから記録内容を確認できます。"
-      : `こんにちは、進行を担当する${announcerInfo.surname}です。会議の発言を記録しながら、論点整理と最後のまとめをサポートします。`;
+      : "",
+  );
+  $<HTMLParagraphElement>("voiceTalkHint").textContent = buildDefaultVoiceHint();
 }
 
 async function toggleRecording(): Promise<void> {
@@ -1807,9 +1794,10 @@ async function toggleRecording(): Promise<void> {
       const blob = new Blob(recordedChunks, { type: mediaRecorder?.mimeType || "audio/webm" });
       const fd = new FormData();
       fd.append("file", blob, "utterance.webm");
-      fd.append("speaker", $<HTMLSelectElement>("speakerSelect").value);
+      fd.append("speaker", "参加者");
       fd.append("model", $<HTMLInputElement>("modelInput").value.trim());
       fd.append("use_mock", String(shouldUseMock()));
+      fd.append("facilitator_id", currentAnnouncerPreset);
 
       try {
         const res = await apiJson<{
@@ -1856,9 +1844,12 @@ async function startOrStopVoiceConversation(): Promise<void> {
   const heardLine = $<HTMLParagraphElement>("userHeardText");
 
   if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
+    voiceTalkManualStop = true;
     voiceTalkRecorder.stop();
     return;
   }
+
+  voiceTalkManualStop = false;
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -1930,6 +1921,20 @@ async function startOrStopVoiceConversation(): Promise<void> {
 
       if (timedOutSilence || chunks.length === 0) {
         avatar.setState("idle");
+        const continuousOn = $<HTMLInputElement>("continuousTalkCheck").checked;
+        if (timedOutSilence && continuousOn && !voiceTalkManualStop && !isCurrentMeetingCompleted()) {
+          window.setTimeout(() => {
+            if (
+              $<HTMLInputElement>("continuousTalkCheck").checked &&
+              !isCurrentMeetingCompleted() &&
+              !echoGateActive &&
+              !voiceTalkRecorder
+            ) {
+              void startOrStopVoiceConversation();
+            }
+          }, 150);
+          return;
+        }
         hint.hidden = false;
         hint.textContent = "音声が検出されませんでした。「声でAIと話す」を押して話しかけてください。";
         return;
@@ -1940,7 +1945,10 @@ async function startOrStopVoiceConversation(): Promise<void> {
       avatar.setState("thinking");
       btn.disabled = true;
       hint.hidden = false;
-      hint.textContent = "🧠 Whisperで音声認識 ＆ AI返答を作成中...";
+      hint.textContent =
+        currentResponseMode === "always"
+          ? "🧠 Whisperで音声認識 ＆ AI返答を作成中..."
+          : "🎧 Whisperで音声認識中...（通常会話はボード記録／名前呼び時は回答）";
 
       const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
       const fd = new FormData();
@@ -1951,10 +1959,14 @@ async function startOrStopVoiceConversation(): Promise<void> {
       );
       fd.append("model", $<HTMLInputElement>("modelInput").value.trim());
       fd.append("use_mock", String(shouldUseMock()));
+      fd.append("facilitator_id", currentAnnouncerPreset);
+      fd.append("response_mode", currentResponseMode);
 
       try {
         const res = await apiJson<{
           skipped: boolean;
+          replied?: boolean;
+          listen_only?: boolean;
           is_summary?: boolean;
           transcribed_text: string;
           utterance?: Utterance;
@@ -1965,6 +1977,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           audio_url?: string | null;
           board?: BoardMap;
           agenda_state?: AgendaState;
+          facilitator_name?: string;
         }>(`/api/meetings/${currentMeetingId}/voice-chat`, {
           method: "POST",
           body: fd,
@@ -1975,16 +1988,30 @@ async function startOrStopVoiceConversation(): Promise<void> {
         if (res.skipped || !res.transcribed_text) {
           localVoiceActionInFlight = false;
           avatar.setState("idle");
+          if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
+            window.setTimeout(() => {
+              if (
+                $<HTMLInputElement>("continuousTalkCheck").checked &&
+                !isCurrentMeetingCompleted() &&
+                !echoGateActive &&
+                !voiceTalkRecorder
+              ) {
+                void startOrStopVoiceConversation();
+              }
+            }, 150);
+            return;
+          }
           hint.hidden = false;
           hint.textContent = "無音のためスキップしました。もう一度話しかけてください。";
           return;
         }
 
+        const isListenOnly = res.listen_only === true || res.replied === false;
         heardLine.hidden = false;
-        heardLine.textContent = `あなた: 「${res.transcribed_text}」`;
-        if (res.next_focus) {
-          $<HTMLElement>("nextFocusText").textContent = res.next_focus;
-        }
+        heardLine.textContent = isListenOnly
+          ? `📝 記録のみ: 「${res.transcribed_text}」`
+          : `あなた: 「${res.transcribed_text}」`;
+
         if (res.utterance) {
           appendUtteranceLocal(res.utterance);
         }
@@ -1994,6 +2021,27 @@ async function startOrStopVoiceConversation(): Promise<void> {
         }
         if (res.agenda_state) {
           applyAgendaState(res.agenda_state);
+        }
+
+        if (isListenOnly) {
+          localVoiceActionInFlight = false;
+          avatar.setState("idle");
+          const surname = res.facilitator_name || getCurrentAnnouncerInfo().surname;
+          hint.hidden = false;
+          hint.textContent = `📝 議事ボードへ記録しました（「${surname}さん」と呼びかけると音声で回答します）`;
+          if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
+            window.setTimeout(() => {
+              if (
+                $<HTMLInputElement>("continuousTalkCheck").checked &&
+                !isCurrentMeetingCompleted() &&
+                !echoGateActive &&
+                !voiceTalkRecorder
+              ) {
+                void startOrStopVoiceConversation();
+              }
+            }, 150);
+          }
+          return;
         }
 
         if (res.is_summary && currentMeeting) {
@@ -2029,7 +2077,11 @@ async function startOrStopVoiceConversation(): Promise<void> {
     btn.classList.add("listening");
     btn.textContent = "⏹ 聞き取り中（クリックで即送信）";
     hint.hidden = false;
-    hint.textContent = "🎤 話しかけてください（例：「こんにちは」「未決定事項を教えて」「会議を締めてください」）";
+    const activeSurname = getCurrentAnnouncerInfo().surname;
+    hint.textContent =
+      currentResponseMode === "always"
+        ? "🎤 話しかけてください（例：「こんにちは」「未決定事項を教えて」「会議を締めてください」）"
+        : `🎤 聞き取り中（通常会話はボードへ自動記録／「${activeSurname}さん、論点整理して」と呼ぶと回答）`;
   } catch {
     showToast("マイクの使用をブラウザで「許可」してください。", "error");
   }
@@ -2273,7 +2325,6 @@ function bindEvents(): void {
   const agendaDrawer = $<HTMLDialogElement>("agendaDrawer");
 
   $<HTMLButtonElement>("openBoardDrawerBtn").addEventListener("click", () => boardDrawer.showModal());
-  $<HTMLButtonElement>("topBoardBtn").addEventListener("click", () => boardDrawer.showModal());
   $<HTMLButtonElement>("liveOpenBoardBtn").addEventListener("click", () => boardDrawer.showModal());
   $<HTMLButtonElement>("liveAddBoardBtn").addEventListener("click", () => openBoardItemModal());
   $<HTMLButtonElement>("openLogDrawerBtn").addEventListener("click", () => logDrawer.showModal());
@@ -2332,6 +2383,7 @@ function bindEvents(): void {
       .forEach((radio) => {
         radio.checked = radio.value === preset;
       });
+    updateResponseModeHint();
   };
 
   const savedAnnouncer = window.localStorage.getItem(
@@ -2342,6 +2394,41 @@ function bindEvents(): void {
   } else {
     applyAnnouncerPreset("hinata", false);
   }
+
+  const responseModeSelect = $<HTMLSelectElement>("responseModeSelect");
+  const savedResponseMode = window.localStorage.getItem(
+    RESPONSE_MODE_STORAGE_KEY,
+  ) as VoiceResponseMode | null;
+  if (
+    savedResponseMode === "name_only" ||
+    savedResponseMode === "name_or_request" ||
+    savedResponseMode === "always"
+  ) {
+    currentResponseMode = savedResponseMode;
+  } else {
+    currentResponseMode = "name_only";
+  }
+  responseModeSelect.value = currentResponseMode;
+  updateResponseModeHint();
+  responseModeSelect.addEventListener("change", () => {
+    const mode = responseModeSelect.value as VoiceResponseMode;
+    currentResponseMode = mode;
+    window.localStorage.setItem(RESPONSE_MODE_STORAGE_KEY, mode);
+    updateResponseModeHint();
+    const label =
+      mode === "name_only"
+        ? `「${getCurrentAnnouncerInfo().surname}さん」呼びかけ時のみ応答モードにしました。`
+        : mode === "name_or_request"
+          ? "名前呼び＋直接依頼で応答するモードにしました。"
+          : "すべての発言に応答するモードにしました。";
+    showToast(label, "info");
+  });
+
+  $<HTMLButtonElement>("replayGreetingBtn").addEventListener("click", () => {
+    if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+    if (settingsDrawer.open) settingsDrawer.close();
+    void speakStartupGreeting(currentMeetingId);
+  });
 
   document
     .querySelectorAll<HTMLInputElement>('input[name="announcer_preset"]')
@@ -2384,55 +2471,9 @@ function bindEvents(): void {
     btn.textContent = soundEnabled ? "🔊 音声読み上げ ON" : "🔇 音声読み上げ OFF";
   });
 
-  $<HTMLButtonElement>("sampleUtteranceBtn").addEventListener("click", () => {
-    const s = SAMPLES[sampleIdx % SAMPLES.length];
-    sampleIdx += 1;
-    $<HTMLSelectElement>("speakerSelect").value = s.speaker;
-    $<HTMLTextAreaElement>("utteranceInput").value = s.text;
-  });
-
   $<HTMLButtonElement>("recordBtn").addEventListener("click", toggleRecording);
   $<HTMLButtonElement>("voiceTalkBtn").addEventListener("click", () => {
     startOrStopVoiceConversation();
-  });
-
-  $<HTMLFormElement>("utteranceForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (isCurrentMeetingCompleted()) {
-      showToast("完了済みの会議には発言を追加できません。", "error");
-      return;
-    }
-    const input = $<HTMLTextAreaElement>("utteranceInput");
-    const text = input.value.trim();
-    if (!text || !currentMeetingId) return;
-
-    const btn = $<HTMLButtonElement>("addUtteranceBtn");
-    btn.disabled = true;
-    avatar.setState("thinking");
-    try {
-      const res = await apiJson<{ utterance: Utterance; board: BoardMap }>(
-        `/api/meetings/${currentMeetingId}/utterances`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            text,
-            speaker: $<HTMLSelectElement>("speakerSelect").value,
-            model: $<HTMLInputElement>("modelInput").value.trim(),
-            use_mock: shouldUseMock(),
-          }),
-        },
-      );
-      input.value = "";
-      appendUtteranceLocal(res.utterance);
-      currentBoard = res.board;
-      renderBoard(currentBoard);
-      showToast("発言を記録し、議事ボードを更新しました。", "success");
-    } catch (err) {
-      showToast((err as Error).message, "error");
-    } finally {
-      btn.disabled = isCurrentMeetingCompleted();
-      avatar.setState("idle");
-    }
   });
 
   const triggerFacilitate = async (question: string) => {
@@ -2456,9 +2497,9 @@ function bindEvents(): void {
           question,
           model: $<HTMLInputElement>("modelInput").value.trim(),
           use_mock: shouldUseMock(),
+          facilitator_id: currentAnnouncerPreset,
         }),
       });
-      $<HTMLElement>("nextFocusText").textContent = res.next_focus;
       await playFacilitatorVoice(res.spoken_message, res.audio_url, () => {
         localVoiceActionInFlight = false;
       });
@@ -2470,19 +2511,6 @@ function bindEvents(): void {
   };
 
   $<HTMLButtonElement>("timeCheckBtn").addEventListener("click", () => triggerFacilitate(""));
-
-  $<HTMLFormElement>("askForm").addEventListener("submit", (e) => {
-    e.preventDefault();
-    if (isCurrentMeetingCompleted()) {
-      showToast("完了済みの会議ではAIへの質問送信はできません。", "error");
-      return;
-    }
-    const askInput = $<HTMLInputElement>("askInput");
-    const q = askInput.value.trim() || "ここまでの論点を整理してください";
-    askInput.value = "";
-    logDrawer.close();
-    triggerFacilitate(q);
-  });
 
   $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
     if (!currentMeetingId || isCurrentMeetingCompleted()) return;
@@ -2501,6 +2529,7 @@ function bindEvents(): void {
         body: JSON.stringify({
           model: $<HTMLInputElement>("modelInput").value.trim(),
           use_mock: shouldUseMock(),
+          facilitator_id: currentAnnouncerPreset,
         }),
       });
 
@@ -2551,7 +2580,7 @@ function bindEvents(): void {
             item_id: editingBoardItemId,
             category: $<HTMLSelectElement>("manualCategory").value,
             content,
-            is_locked: $<HTMLInputElement>("manualLockCheck").checked,
+            is_locked: true,
           }),
         },
       );

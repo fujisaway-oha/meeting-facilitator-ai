@@ -220,21 +220,6 @@
           <h2 id="meetingTitleHeading" class="hud-meeting-title">会議タイトル</h2>
           <span id="avatarStatePill" class="hud-chip chip-state">待機中（傾聴モード）</span>
         </div>
-
-        <div class="hud-focus-pill">
-          <span class="focus-prefix">注目論点</span>
-          <strong id="nextFocusText">発言を聞き取りながら論点を整理します</strong>
-        </div>
-
-        <div class="hud-status-cluster">
-          <button id="topBoardBtn" type="button" class="hud-board-summary-btn">
-            📋 ボード <span id="boardCountsText">決0・要0・素0・未0</span>
-          </button>
-          <span id="stageHealthDots" class="hud-health-dots" role="status" aria-label="AI接続状態">
-            <span id="ollamaDot" class="health-dot dot-warn" aria-hidden="true"></span>
-            <span id="voicevoxDot" class="health-dot dot-warn" aria-hidden="true"></span>
-          </span>
-        </div>
       </header>
 
       <!-- 完了済み会議の閲覧モードガードバナー -->
@@ -332,7 +317,7 @@
     <div class="hud-bottom-stack">
       <section class="ai-subtitle-glass" aria-label="AI発話字幕" aria-live="polite">
         <p id="userHeardText" class="heard-line" hidden></p>
-        <p id="subtitleText" class="ai-subtitle-line">こんにちは。会議の発言を記録しながら、論点整理と最後のまとめを担当します。</p>
+        <p id="subtitleText" class="ai-subtitle-line" hidden></p>
         <p id="voiceTalkHint" class="hud-sub-hint">下の「声でAIと話す」から話しかけると、声で返事します（話し終えると自動送信）</p>
       </section>
 
@@ -395,7 +380,7 @@
           <p id="meetingAgendaText" class="drawer-subtext"></p>
         </div>
         <div class="drawer-header-actions">
-          <button id="openAddBoardItemBtn" type="button" class="btn-secondary-dark btn-nowrap">＋ 手動追加（🔒保護）</button>
+          <button id="openAddBoardItemBtn" type="button" class="btn-secondary-dark btn-nowrap">＋ 手動追加</button>
           <form method="dialog"><button value="close" class="btn-close-drawer" aria-label="閉じる">✕</button></form>
         </div>
       </header>
@@ -421,45 +406,15 @@
     </div>
   </dialog>
 
-  <!-- DRW-02: 半透明サイドドロワー② 全文文字起こしログ ＆ テキスト手入力 -->
+  <!-- DRW-02: 半透明サイドドロワー② 全文文字起こしログ -->
   <dialog id="logDrawer" class="glass-drawer" closedby="any" aria-labelledby="logDrawerTitle">
     <div class="drawer-inner">
       <header class="drawer-header">
-        <div>
-          <h2 id="logDrawerTitle">📜 会話の全文ログ ＆ テキスト入力</h2>
-          <p id="echoGateStatus" class="drawer-subtext">待機中</p>
-        </div>
+        <h2 id="logDrawerTitle">📜 会話の全文ログ</h2>
         <form method="dialog"><button value="close" class="btn-close-drawer" aria-label="閉じる">✕</button></form>
       </header>
 
       <ol id="transcriptList" class="log-list"></ol>
-
-      <section class="drawer-section">
-        <div class="drawer-row-between">
-          <h3>発言をテキストで記録（議事ボード更新）</h3>
-          <button id="sampleUtteranceBtn" type="button" class="btn-secondary-dark">サンプル発言を挿入</button>
-        </div>
-        <form id="utteranceForm" action="#" method="POST" class="utterance-form">
-          <label for="speakerSelect" class="visually-hidden">発言区分</label>
-          <select id="speakerSelect" name="speaker">
-            <option value="参加者">参加者</option>
-            <option value="クライアント">クライアント</option>
-            <option value="制作担当">制作担当</option>
-          </select>
-          <label for="utteranceInput" class="visually-hidden">発言テキスト</label>
-          <textarea id="utteranceInput" name="text" placeholder="発言テキストを入力して記録"></textarea>
-          <button id="addUtteranceBtn" type="submit" class="btn-primary">記録</button>
-        </form>
-      </section>
-
-      <section class="drawer-section">
-        <h3>AIファシリテーターへテキストで指示・質問</h3>
-        <form id="askForm" action="#" method="POST" class="ask-row">
-          <label for="askInput" class="visually-hidden">AIへの呼びかけ内容</label>
-          <input id="askInput" name="question" type="text" placeholder="例：未決定事項だけ整理して読み上げて">
-          <button id="askBtn" type="submit" class="btn-primary">🙋 送信</button>
-        </form>
-      </section>
     </div>
   </dialog>
 
@@ -514,6 +469,23 @@
       </div>
 
       <div class="form-group">
+        <label for="responseModeSelect">音声対話の応答モード</label>
+        <select id="responseModeSelect" name="response_mode">
+          <option value="name_only">名前を呼ばれた時のみ回答（通常会話は裏でボード記録）</option>
+          <option value="name_or_request">名前呼び＋直接依頼で回答（通常会話は裏でボード記録）</option>
+          <option value="always">すべての発言に回答（従来モード）</option>
+        </select>
+        <span id="responseModeHint" class="field-hint">「日向さん、〜」など名前で呼びかけた時だけ論点整理・音声回答します</span>
+      </div>
+
+      <div class="form-group">
+        <button id="replayGreetingBtn" type="button" class="btn-secondary-dark btn-full">
+          👋 音声テスト（自己紹介を再生）
+        </button>
+        <span class="field-hint">会議本番の自己紹介は「▶ 会議を開始」押下時にLLMが自然な開会挨拶として読み上げます</span>
+      </div>
+
+      <div class="form-group">
         <label for="avatarModeSelect">アバター表示モード</label>
         <select id="avatarModeSelect" name="avatar_mode">
           <option value="auto">自動（VRM / 動画 / 女性アナウンサー）</option>
@@ -565,12 +537,8 @@
         <label for="manualContent">項目内容（必須）</label>
         <input id="manualContent" name="content" type="text" required placeholder="例：納期は12月20日で確定">
       </div>
-      <label class="checkbox-row" for="manualLockCheck">
-        <input id="manualLockCheck" name="is_locked" type="checkbox" checked>
-        🔒 AI自動更新による上書き・削除から保護する
-      </label>
       <div class="dialog-buttons">
-        <button id="submitBoardItemBtn" type="submit" class="btn-primary">🔒 保存する</button>
+        <button id="submitBoardItemBtn" type="submit" class="btn-primary">追加する</button>
         <button id="cancelAddBoardBtn" type="button" class="btn-ghost-light">キャンセル</button>
       </div>
     </form>

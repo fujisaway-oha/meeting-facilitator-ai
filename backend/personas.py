@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Literal
+
+ResponseMode = Literal["name_only", "name_or_request", "always"]
+
+
+@dataclass(frozen=True)
+class FacilitatorPersona:
+    id: str
+    surname: str
+    reading: str
+    role_tag: str
+    description: str
+    style_instruction: str
+    aliases: tuple[str, ...]
+    greeting_template: str
+
+    def build_greeting(self) -> str:
+        return self.greeting_template
+
+
+PERSONAS: dict[str, FacilitatorPersona] = {
+    "hinata": FacilitatorPersona(
+        id="hinata",
+        surname="日向",
+        reading="ひなた",
+        role_tag="アクティブ進行",
+        description="ブレスト・意見出し向き",
+        style_instruction="明るく前向きでテンポよく、参加者の意見を引き出すアクティブな進行トーンで話してください。",
+        aliases=(
+            "日向",
+            "ひなた",
+            "ヒナタ",
+            "陽向",
+            "日向さん",
+            "ひなたさん",
+            "ヒナタさん",
+            "日向ちゃん",
+            "ひなたちゃん",
+        ),
+        greeting_template=(
+            "こんにちは、進行を担当する日向です。"
+            "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
+            "ご用の際は「日向さん」と声をかけてくださいね。"
+        ),
+    ),
+    "asakura": FacilitatorPersona(
+        id="asakura",
+        surname="朝倉",
+        reading="あさくら",
+        role_tag="モーニング・定番",
+        description="爽やか・定例会議向き",
+        style_instruction="爽やかで落ち着きがあり、安心感のある丁寧な進行トーンで話してください。",
+        aliases=(
+            "朝倉",
+            "あさくら",
+            "アサクラ",
+            "浅倉",
+            "麻倉",
+            "朝倉さん",
+            "あさくらさん",
+            "アサクラさん",
+        ),
+        greeting_template=(
+            "こんにちは、進行を担当する朝倉です。"
+            "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
+            "ご用の際は「朝倉さん」と声をかけてくださいね。"
+        ),
+    ),
+    "minase": FacilitatorPersona(
+        id="minase",
+        surname="水瀬",
+        reading="みなせ",
+        role_tag="スマート進行",
+        description="商談・クライアント向け",
+        style_instruction="簡潔で洗練された、商談やクライアント対応に適したスマートで丁寧な進行トーンで話してください。",
+        aliases=(
+            "水瀬",
+            "みなせ",
+            "ミナセ",
+            "皆瀬",
+            "水瀬さん",
+            "みなせさん",
+            "ミナセさん",
+        ),
+        greeting_template=(
+            "こんにちは、進行を担当する水瀬です。"
+            "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
+            "ご用の際は「水瀬さん」と声をかけてくださいね。"
+        ),
+    ),
+}
+
+DEFAULT_FACILITATOR_ID = "hinata"
+
+GENERIC_FACILITATOR_CALLS: tuple[str, ...] = (
+    "ファシリテーター",
+    "ファシリテータ",
+    "ファシリ",
+    "走りテータ",
+    "進行役",
+    "司会",
+    "aiさん",
+    "エーアイさん",
+    "アバターさん",
+)
+
+DIRECT_FACILITATOR_REQUEST_MARKERS: tuple[str, ...] = (
+    "論点整理",
+    "論点を整理",
+    "ボードを整理",
+    "ボード整理",
+    "整理して",
+    "未決定事項を教えて",
+    "未決事項を教えて",
+    "素材待ちを教えて",
+    "ここまでのまとめ",
+    "まとめてください",
+    "まとめをお願い",
+    "総括して",
+    "会議を締めて",
+    "会議を閉めて",
+    "会議を終わ",
+    "会議を始め",
+    "会議を開始",
+    "次の議題",
+    "次のテーマ",
+    "延長して",
+    "進めてください",
+    "自己紹介",
+    "名前を教えて",
+    "お名前は",
+    "聞こえますか",
+    "聞こえてますか",
+)
+
+_WHITESPACE_RE = re.compile(r"[\s　]+")
+
+
+def normalize_facilitator_id(facilitator_id: str | None) -> str:
+    key = (facilitator_id or "").strip().lower()
+    if key in PERSONAS:
+        return key
+    return DEFAULT_FACILITATOR_ID
+
+
+def get_persona(facilitator_id: str | None = None) -> FacilitatorPersona:
+    return PERSONAS[normalize_facilitator_id(facilitator_id)]
+
+
+def normalize_response_mode(mode: str | None) -> ResponseMode:
+    val = (mode or "").strip().lower()
+    if val in ("name_only", "name_or_request", "always"):
+        return val  # type: ignore[return-value]
+    return "name_only"
+
+
+def build_identity_prompt(facilitator_id: str | None = None) -> str:
+    persona = get_persona(facilitator_id)
+    return (
+        f"あなたの名前は「{persona.surname}（{persona.reading}）」です。"
+        f"会議室のモニターから参加している『進行役（AIファシリテーター）』で、担当スタイルは「{persona.role_tag}（{persona.description}）」です。\n"
+        f"{persona.style_instruction}\n"
+        f"参加者から「{persona.surname}」「{persona.surname}さん」「{persona.reading}」「ファシリテーター」などと呼ばれた場合は、"
+        f"あなた自身への呼びかけとして認識し、名前を尋ねられた場合や自己紹介を求められた場合は自分が「{persona.surname}」であることを自然に答えてください。"
+    )
+
+
+def build_whisper_initial_prompt(facilitator_id: str | None = None) -> str:
+    active = get_persona(facilitator_id)
+    other_names = [
+        f"{p.surname}さん、{p.reading}"
+        for pid, p in PERSONAS.items()
+        if pid != active.id
+    ]
+    names_hint = f"{active.surname}さん、{active.surname}、{active.reading}、" + "、".join(other_names)
+    return (
+        f"Web制作の打ち合わせ会議。ファシリテーター、{names_hint}、"
+        "議事録、アジェンダ、決定事項、クライアント要望、素材待ち、未決定事項、"
+        "論点整理、本日のまとめ、会議を締めてください。"
+    )
+
+
+def _normalize_for_match(text: str) -> str:
+    return _WHITESPACE_RE.sub("", text.strip()).lower()
+
+
+def is_addressed_to_facilitator(
+    text: str,
+    facilitator_id: str | None = None,
+    mode: str | None = "name_only",
+) -> tuple[bool, str]:
+    """発話がファシリテーターへの呼びかけ／指示かどうかを判定する。"""
+    resolved_mode = normalize_response_mode(mode)
+    if resolved_mode == "always":
+        return True, "always"
+
+    normalized = _normalize_for_match(text)
+    if not normalized:
+        return False, "empty"
+
+    persona = get_persona(facilitator_id)
+    for alias in persona.aliases:
+        if alias.lower() in normalized:
+            return True, "name_match"
+
+    for generic in GENERIC_FACILITATOR_CALLS:
+        if generic.lower() in normalized:
+            return True, "role_match"
+
+    if resolved_mode == "name_or_request":
+        for marker in DIRECT_FACILITATOR_REQUEST_MARKERS:
+            if marker.lower() in normalized:
+                return True, "direct_request"
+
+    return False, "not_addressed"
+
+
+def is_identity_question(text: str) -> bool:
+    """発話がファシリテーター自身の名前・自己紹介を尋ねているかを判定する。"""
+    normalized = _normalize_for_match(text)
+    markers = (
+        "名前は",
+        "お名前",
+        "名前を教えて",
+        "名前教えて",
+        "誰ですか",
+        "だれですか",
+        "自己紹介",
+        "あなたは誰",
+        "あなたはだれ",
+        "自分の名前",
+        "認識して",
+    )
+    return any(m in normalized for m in markers)
