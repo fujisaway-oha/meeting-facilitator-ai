@@ -11,13 +11,16 @@ import {
 } from "./api/client";
 import {
   ACTIVE_AVATAR_MODE_LABELS,
+  ANNOUNCER_PRESETS,
   Hybrid3DAvatarRenderer,
+  type AnnouncerPresetId,
   type AvatarRenderMode,
 } from "./avatar/AvatarRenderer";
 
 const ECHO_TAIL_GUARD_MS = 300;
 const RECENT_HUD_COUNT = 4;
 const AVATAR_MODE_STORAGE_KEY = "meeting_ai_avatar_mode";
+const ANNOUNCER_PRESET_STORAGE_KEY = "meeting_ai_announcer_preset";
 
 const SAMPLES = [
   { speaker: "クライアント", text: "スマホ表示のとき、画面下部に予約ボタンを固定したいです。" },
@@ -49,6 +52,7 @@ const avatar = new Hybrid3DAvatarRenderer(
 let playbackAudioCtx: AudioContext | null = null;
 let activePlaybackAudio: HTMLAudioElement | null = null;
 let activePlaybackSource: MediaElementAudioSourceNode | null = null;
+let currentAnnouncerPreset: AnnouncerPresetId = "hinata";
 
 let ollamaConnected = false;
 let soundEnabled = true;
@@ -1761,11 +1765,14 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
   await refreshHealth();
   await selectMeeting(meetingId);
 
+  const announcerInfo =
+    ANNOUNCER_PRESETS.find((p) => p.id === currentAnnouncerPreset) ?? ANNOUNCER_PRESETS[0];
+
   $<HTMLParagraphElement>("userHeardText").hidden = true;
   $<HTMLParagraphElement>("subtitleText").textContent =
     currentMeeting?.status === "completed"
       ? "この会議は完了済みです。右のボード・ログから記録内容を確認できます。"
-      : "こんにちは。会議の発言を記録しながら、論点整理と最後のまとめを担当します。";
+      : `こんにちは、進行を担当する${announcerInfo.surname}です。会議の発言を記録しながら、論点整理と最後のまとめをサポートします。`;
 }
 
 async function toggleRecording(): Promise<void> {
@@ -2310,10 +2317,52 @@ function bindEvents(): void {
     void runAgendaCommand("next", { skip_current: false, speak: true });
   });
 
+  const applyAnnouncerPreset = (preset: AnnouncerPresetId, persist = true) => {
+    currentAnnouncerPreset = preset;
+    if (persist) {
+      window.localStorage.setItem(ANNOUNCER_PRESET_STORAGE_KEY, preset);
+    }
+    avatar.setAnnouncerPreset?.(preset);
+    const drawerSelect = document.getElementById("announcerPresetSelect") as HTMLSelectElement | null;
+    if (drawerSelect && drawerSelect.value !== preset) {
+      drawerSelect.value = preset;
+    }
+    document
+      .querySelectorAll<HTMLInputElement>('input[name="announcer_preset"]')
+      .forEach((radio) => {
+        radio.checked = radio.value === preset;
+      });
+  };
+
+  const savedAnnouncer = window.localStorage.getItem(
+    ANNOUNCER_PRESET_STORAGE_KEY,
+  ) as AnnouncerPresetId | null;
+  if (savedAnnouncer === "hinata" || savedAnnouncer === "asakura" || savedAnnouncer === "minase") {
+    applyAnnouncerPreset(savedAnnouncer, false);
+  } else {
+    applyAnnouncerPreset("hinata", false);
+  }
+
+  document
+    .querySelectorAll<HTMLInputElement>('input[name="announcer_preset"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (radio.checked) {
+          applyAnnouncerPreset(radio.value as AnnouncerPresetId);
+        }
+      });
+    });
+
+  const announcerPresetSelect = $<HTMLSelectElement>("announcerPresetSelect");
+  announcerPresetSelect.addEventListener("change", () => {
+    applyAnnouncerPreset(announcerPresetSelect.value as AnnouncerPresetId);
+  });
+
   const avatarModeSelect = $<HTMLSelectElement>("avatarModeSelect");
   const savedAvatarMode = window.localStorage.getItem(AVATAR_MODE_STORAGE_KEY) as AvatarRenderMode | null;
   if (
     savedAvatarMode === "auto" ||
+    savedAvatarMode === "announcer-25d" ||
     savedAvatarMode === "3d-builtin" ||
     savedAvatarMode === "3d-vrm" ||
     savedAvatarMode === "video" ||

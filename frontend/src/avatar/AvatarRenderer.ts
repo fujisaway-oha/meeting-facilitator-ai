@@ -1,8 +1,27 @@
-import { ThreeAvatarScene } from "./ThreeAvatarScene";
+import {
+  ANNOUNCER_PRESETS,
+  Announcer25DLayer,
+  type AnnouncerPresetId,
+  type AnnouncerPresetInfo,
+} from "./Announcer25DLayer";
+import type { ThreeAvatarScene } from "./ThreeAvatarScene";
+
+export { ANNOUNCER_PRESETS, type AnnouncerPresetId, type AnnouncerPresetInfo };
 
 export type AvatarState = "idle" | "listening" | "thinking" | "speaking";
-export type AvatarRenderMode = "auto" | "3d-builtin" | "3d-vrm" | "video" | "svg";
-export type ActiveAvatarMode = "3d-builtin" | "3d-vrm" | "video" | "svg";
+export type AvatarRenderMode =
+  | "auto"
+  | "announcer-25d"
+  | "3d-vrm"
+  | "3d-builtin"
+  | "video"
+  | "svg";
+export type ActiveAvatarMode =
+  | "announcer-25d"
+  | "3d-vrm"
+  | "3d-builtin"
+  | "video"
+  | "svg";
 
 export interface AvatarRenderer {
   mount(container: HTMLElement): Promise<void>;
@@ -10,6 +29,7 @@ export interface AvatarRenderer {
   setUseCustomVideos(enabled: boolean): void;
   setVrmModelUrl?(url: string | null): void;
   setPreferredMode?(mode: AvatarRenderMode): void;
+  setAnnouncerPreset?(preset: AnnouncerPresetId): void;
   setActive?(active: boolean): void;
   bindAudioSource?(audioContext: AudioContext, sourceNode: AudioNode): void;
   dispose(): void;
@@ -23,8 +43,9 @@ export const AVATAR_STATE_LABELS: Record<AvatarState, string> = {
 };
 
 export const ACTIVE_AVATAR_MODE_LABELS: Record<ActiveAvatarMode, string> = {
-  "3d-builtin": "ビルトイン 3D アバター（Three.js）",
+  "announcer-25d": "女性アナウンサー（2.5D・標準）",
   "3d-vrm": "VRM 3D キャラクター",
+  "3d-builtin": "ビルトイン 3D モデル（Three.js）",
   video: "カスタムループ動画（MP4）",
   svg: "軽量 2D SVG（フォールバック）",
 };
@@ -226,14 +247,15 @@ export class HybridVideoSvgAvatarRenderer implements AvatarRenderer {
 }
 
 /**
- * 案C：ハイブリッド 3D アバターレンダラー
- * - 標準で Three.js ビルトイン 3D アバターを描画
- * - static/models/*.vrm 配置時は自動で VRM 3D キャラクターへ切替
- * - static/videos/idle.mp4 & talk.mp4 配置時（または明示切替時）は動画モードに対応
- * - WebGL 非対応・ロスト時は自動で軽量 2D SVG へフォールバック
+ * ハイブリッドアバターレンダラー
+ * - 標準では 3人の女性アナウンサー（日向 / 朝倉 / 水瀬）の 2.5D アニメーションを描画
+ * - static/models/*.vrm 配置時は自動で VRM 3D キャラクターへ切替（遅延ロード）
+ * - static/videos/idle.mp4 & talk.mp4 配置時はカスタム動画へ自動切替
+ * - ビルトイン 3D モデル（Three.js）や軽量 2D SVG への明示切替にも対応
  */
 export class Hybrid3DAvatarRenderer implements AvatarRenderer {
   private container: HTMLElement | null = null;
+  private announcerLayer: Announcer25DLayer | null = null;
   private threeLayer: HTMLDivElement | null = null;
   private threeScene: ThreeAvatarScene | null = null;
   private videoIdle: HTMLVideoElement | null = null;
@@ -245,13 +267,17 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
 
   private state: AvatarState = "idle";
   private preferredMode: AvatarRenderMode = "auto";
-  private activeMode: ActiveAvatarMode = "svg";
+  private activeMode: ActiveAvatarMode = "announcer-25d";
+  private announcerPreset: AnnouncerPresetId = "hinata";
   private useVideos = false;
   private vrmModelUrl: string | null = null;
   private vrmLoadFailedUrl: string | null = null;
   private webglAvailable = true;
   private stageActive = true;
   private modeApplyToken = 0;
+
+  private lastAudioCtx: AudioContext | null = null;
+  private lastSourceNode: AudioNode | null = null;
 
   constructor(
     onStateChange?: (label: string, state: AvatarState) => void,
@@ -262,13 +288,18 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
   }
 
   async mount(container: HTMLElement): Promise<void> {
-    this.disposeThreeOnly();
+    this.disposeLayersOnly();
     this.container = container;
     container.replaceChildren();
     container.dataset.state = this.state;
 
+    const announcerLayer = new Announcer25DLayer();
+    announcerLayer.setPreset(this.announcerPreset);
+    announcerLayer.setState(this.state);
+
     const threeLayer = document.createElement("div");
     threeLayer.className = "avatar-3d-layer";
+    threeLayer.hidden = true;
     const glow = document.createElement("div");
     glow.className = "avatar-3d-ambient";
     threeLayer.appendChild(glow);
@@ -296,24 +327,12 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
     const svgWrap = createSvgFallbackElement();
     svgWrap.hidden = true;
 
-    container.append(threeLayer, vIdle, vTalk, svgWrap);
+    container.append(announcerLayer.element, threeLayer, vIdle, vTalk, svgWrap);
+    this.announcerLayer = announcerLayer;
     this.threeLayer = threeLayer;
     this.videoIdle = vIdle;
     this.videoTalk = vTalk;
     this.svgWrap = svgWrap;
-
-    try {
-      this.threeScene = new ThreeAvatarScene(threeLayer, () => {
-        this.webglAvailable = false;
-        void this.applyResolvedMode();
-      });
-      this.webglAvailable = true;
-      this.threeScene.setState(this.state);
-      this.threeScene.setActive(this.stageActive);
-    } catch {
-      this.webglAvailable = false;
-      this.threeScene = null;
-    }
 
     await this.applyResolvedMode();
   }
@@ -336,8 +355,16 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
     void this.applyResolvedMode();
   }
 
+  setAnnouncerPreset(preset: AnnouncerPresetId): void {
+    this.announcerPreset = preset;
+    this.announcerLayer?.setPreset(preset);
+  }
+
   setActive(active: boolean): void {
     this.stageActive = active;
+    if (this.announcerLayer) {
+      this.announcerLayer.setActive(active && this.activeMode === "announcer-25d");
+    }
     if (this.threeScene) {
       const shouldRun3D =
         active && (this.activeMode === "3d-builtin" || this.activeMode === "3d-vrm");
@@ -346,6 +373,9 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
   }
 
   bindAudioSource(audioContext: AudioContext, sourceNode: AudioNode): void {
+    this.lastAudioCtx = audioContext;
+    this.lastSourceNode = sourceNode;
+    this.announcerLayer?.bindAudioSource(audioContext, sourceNode);
     this.threeScene?.bindAudioSource(audioContext, sourceNode);
   }
 
@@ -354,6 +384,7 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
     if (this.container) {
       this.container.dataset.state = state;
     }
+    this.announcerLayer?.setState(state);
     this.threeScene?.setState(state);
 
     const label = customLabel || AVATAR_STATE_LABELS[state];
@@ -366,64 +397,111 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
     }
   }
 
+  private async ensureThreeScene(): Promise<ThreeAvatarScene | null> {
+    if (this.threeScene) return this.threeScene;
+    if (!this.webglAvailable || !this.threeLayer) return null;
+
+    try {
+      const { ThreeAvatarScene: SceneClass } = await import("./ThreeAvatarScene");
+      if (!this.threeLayer) return null;
+      const scene = new SceneClass(this.threeLayer, () => {
+        this.webglAvailable = false;
+        void this.applyResolvedMode();
+      });
+      scene.setState(this.state);
+      if (this.lastAudioCtx && this.lastSourceNode) {
+        scene.bindAudioSource(this.lastAudioCtx, this.lastSourceNode);
+      }
+      this.threeScene = scene;
+      return scene;
+    } catch {
+      this.webglAvailable = false;
+      this.threeScene = null;
+      return null;
+    }
+  }
+
   private resolveTargetMode(): ActiveAvatarMode {
-    const can3D = this.webglAvailable && this.threeScene !== null;
+    const can3D = this.webglAvailable;
     const hasUsableVrm =
       can3D && Boolean(this.vrmModelUrl) && this.vrmLoadFailedUrl !== this.vrmModelUrl;
 
     switch (this.preferredMode) {
       case "svg":
         return "svg";
+      case "announcer-25d":
+        return "announcer-25d";
       case "video":
         if (this.useVideos) return "video";
-        return can3D ? "3d-builtin" : "svg";
+        return "announcer-25d";
       case "3d-vrm":
         if (hasUsableVrm) return "3d-vrm";
-        if (can3D) return "3d-builtin";
-        return this.useVideos ? "video" : "svg";
+        return "announcer-25d";
       case "3d-builtin":
         if (can3D) return "3d-builtin";
-        return this.useVideos ? "video" : "svg";
+        return "announcer-25d";
       case "auto":
       default:
         if (hasUsableVrm) return "3d-vrm";
         if (this.useVideos) return "video";
-        if (can3D) return "3d-builtin";
-        return "svg";
+        return "announcer-25d";
     }
   }
 
   private async applyResolvedMode(): Promise<void> {
-    if (!this.container || !this.threeLayer || !this.videoIdle || !this.videoTalk || !this.svgWrap) {
+    if (
+      !this.container ||
+      !this.announcerLayer ||
+      !this.threeLayer ||
+      !this.videoIdle ||
+      !this.videoTalk ||
+      !this.svgWrap
+    ) {
       return;
     }
 
     const token = ++this.modeApplyToken;
     let resolved = this.resolveTargetMode();
 
-    if (resolved === "3d-vrm" && this.threeScene && this.vrmModelUrl) {
-      try {
-        await this.threeScene.useVrm(this.vrmModelUrl);
-      } catch {
-        this.vrmLoadFailedUrl = this.vrmModelUrl;
+    if (resolved === "3d-vrm" && this.vrmModelUrl) {
+      const scene = await this.ensureThreeScene();
+      if (token !== this.modeApplyToken) return;
+      if (scene) {
+        try {
+          await scene.useVrm(this.vrmModelUrl);
+        } catch {
+          this.vrmLoadFailedUrl = this.vrmModelUrl;
+          resolved = this.resolveTargetMode();
+        }
+      } else {
         resolved = this.resolveTargetMode();
       }
       if (token !== this.modeApplyToken) return;
     }
 
-    if (resolved === "3d-builtin" && this.threeScene) {
-      this.threeScene.useBuiltIn();
+    if (resolved === "3d-builtin") {
+      const scene = await this.ensureThreeScene();
+      if (token !== this.modeApplyToken) return;
+      if (scene) {
+        scene.useBuiltIn();
+      } else {
+        resolved = this.resolveTargetMode();
+      }
     }
 
     this.activeMode = resolved;
     this.container.dataset.avatarMode = resolved;
 
+    const show25D = resolved === "announcer-25d";
     const show3D = resolved === "3d-builtin" || resolved === "3d-vrm";
     const showVideo = resolved === "video";
     const showSvg = resolved === "svg";
 
+    this.announcerLayer.element.hidden = !show25D;
     this.threeLayer.hidden = !show3D;
     this.svgWrap.hidden = !showSvg;
+
+    this.announcerLayer.setActive(this.stageActive && show25D);
 
     if (showVideo) {
       if (!this.videoIdle.src) this.videoIdle.src = "/videos/idle.mp4";
@@ -458,7 +536,11 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
     }
   }
 
-  private disposeThreeOnly(): void {
+  private disposeLayersOnly(): void {
+    if (this.announcerLayer) {
+      this.announcerLayer.dispose();
+      this.announcerLayer = null;
+    }
     if (this.threeScene) {
       this.threeScene.dispose();
       this.threeScene = null;
@@ -467,7 +549,7 @@ export class Hybrid3DAvatarRenderer implements AvatarRenderer {
 
   dispose(): void {
     this.modeApplyToken += 1;
-    this.disposeThreeOnly();
+    this.disposeLayersOnly();
     if (this.container) {
       this.container.replaceChildren();
     }

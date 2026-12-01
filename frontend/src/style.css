@@ -287,6 +287,112 @@ h1, h2, h3, p {
 }
 
 /* =========================================================
+   ロビー：女性アナウンサー（進行アバター）選択カード
+   ========================================================= */
+.avatar-picker-fieldset {
+  border: none;
+  margin: 0 0 0.9rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+}
+
+.avatar-picker-fieldset legend {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+  padding: 0;
+}
+
+.avatar-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.55rem;
+}
+
+@media (max-width: 560px) {
+  .avatar-picker-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.avatar-picker-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.65rem 0.45rem;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  border: 2px solid var(--border-soft);
+  cursor: pointer;
+  text-align: center;
+  transition: transform 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.avatar-picker-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(234, 88, 12, 0.52);
+  background: #fff9f2;
+}
+
+.avatar-picker-option input:checked + .avatar-picker-card {
+  background: #fff7ed;
+  border-color: var(--primary);
+  box-shadow: 0 8px 20px rgba(234, 88, 12, 0.15);
+}
+
+.avatar-picker-option input:focus-visible + .avatar-picker-card {
+  outline: 3px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+.avatar-picker-thumb {
+  inline-size: 68px;
+  block-size: 68px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: 50% 18%;
+  background: radial-gradient(circle at 50% 35%, #fffdf9 0%, #f9ebd8 100%);
+  border: 2px solid #ffffff;
+  box-shadow: 0 4px 10px rgba(120, 72, 28, 0.16);
+}
+
+.avatar-picker-name {
+  font-size: 0.9rem;
+  font-weight: 800;
+  color: var(--ink-primary);
+  margin-block-start: 0.15rem;
+}
+
+.avatar-picker-name small {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.avatar-picker-tag {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  background: #efe6da;
+  color: var(--ink-primary);
+}
+
+.avatar-picker-option input:checked + .avatar-picker-card .avatar-picker-tag {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.avatar-picker-desc {
+  font-size: 0.7rem;
+  color: var(--ink-secondary);
+  line-height: 1.25;
+}
+
+/* =========================================================
    ロビー：構造化アジェンダ登録ビルダー
    ========================================================= */
 .agenda-builder {
@@ -686,6 +792,116 @@ h1, h2, h3, p {
   inset: 0;
   display: grid;
   place-items: end center;
+}
+
+/* =========================================================
+   2.5D 女性アナウンサー描画レイヤー（背景馴染み・状態発光・ボケ演出）
+   ========================================================= */
+.avatar-25d-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: end center;
+  padding-block-end: 6.2rem;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.avatar-25d-aura {
+  position: absolute;
+  inline-size: min(56dvw, 680px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  inset-block-end: 10%;
+  background: radial-gradient(
+    circle,
+    rgba(251, 146, 60, 0.24) 0%,
+    rgba(253, 186, 116, 0.12) 45%,
+    rgba(255, 252, 247, 0) 72%
+  );
+  transition: background 0.45s ease, transform 0.45s ease;
+}
+
+.avatar-25d-layer[data-state="speaking"] .avatar-25d-aura {
+  transform: scale(1.09);
+  background: radial-gradient(
+    circle,
+    rgba(20, 184, 166, 0.26) 0%,
+    rgba(94, 234, 212, 0.13) 45%,
+    rgba(255, 252, 247, 0) 72%
+  );
+}
+
+.avatar-25d-layer[data-state="listening"] .avatar-25d-aura {
+  transform: scale(1.06);
+  background: radial-gradient(
+    circle,
+    rgba(251, 113, 133, 0.25) 0%,
+    rgba(253, 164, 175, 0.12) 45%,
+    rgba(255, 252, 247, 0) 72%
+  );
+}
+
+.avatar-25d-layer[data-state="thinking"] .avatar-25d-aura {
+  transform: scale(1.05);
+  background: radial-gradient(
+    circle,
+    rgba(245, 158, 11, 0.28) 0%,
+    rgba(252, 211, 77, 0.14) 45%,
+    rgba(255, 252, 247, 0) 72%
+  );
+}
+
+.avatar-25d-bokeh {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.bokeh-orb {
+  position: absolute;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 247, 230, 0.85) 0%, rgba(251, 146, 60, 0.25) 60%, transparent 100%);
+  filter: blur(1px);
+  opacity: 0.65;
+  animation: bokehFloat 8s ease-in-out infinite alternate;
+}
+
+.bokeh-orb-1 { inline-size: 38px; block-size: 38px; inset-inline-start: 33%; inset-block-start: 22%; animation-delay: 0s; }
+.bokeh-orb-2 { inline-size: 24px; block-size: 24px; inset-inline-start: 64%; inset-block-start: 18%; animation-delay: -1.8s; }
+.bokeh-orb-3 { inline-size: 52px; block-size: 52px; inset-inline-start: 29%; inset-block-start: 52%; animation-delay: -3.2s; opacity: 0.45; }
+.bokeh-orb-4 { inline-size: 30px; block-size: 30px; inset-inline-start: 68%; inset-block-start: 46%; animation-delay: -4.5s; }
+.bokeh-orb-5 { inline-size: 20px; block-size: 20px; inset-inline-start: 41%; inset-block-start: 14%; animation-delay: -2.4s; }
+.bokeh-orb-6 { inline-size: 44px; block-size: 44px; inset-inline-start: 59%; inset-block-start: 62%; animation-delay: -5.1s; opacity: 0.42; }
+
+@keyframes bokehFloat {
+  from { transform: translate3d(0, 8px, 0) scale(0.95); }
+  to { transform: translate3d(6px, -14px, 0) scale(1.08); }
+}
+
+.avatar-25d-stage {
+  position: relative;
+  display: grid;
+  place-items: end center;
+  transform-origin: 50% 82%;
+  will-change: transform;
+  filter: drop-shadow(0 18px 34px rgba(120, 72, 28, 0.18));
+}
+
+.avatar-25d-canvas {
+  display: block;
+  inline-size: auto;
+  block-size: min(78dvh, 720px);
+  max-inline-size: min(92dvw, 560px);
+  aspect-ratio: 573 / 768;
+  -webkit-mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bokeh-orb {
+    animation: none;
+  }
 }
 
 .avatar-3d-layer {

@@ -110,6 +110,39 @@
             </div>
           </fieldset>
 
+          <fieldset class="avatar-picker-fieldset">
+            <legend>進行アバター（女性アナウンサー）</legend>
+            <div class="avatar-picker-grid">
+              <div class="avatar-picker-option">
+                <input id="announcerHinata" class="visually-hidden" type="radio" name="announcer_preset" value="hinata" checked>
+                <label for="announcerHinata" class="avatar-picker-card">
+                  <img class="avatar-picker-thumb" src="/avatars/hinata/idle.png" alt="日向" width="72" height="72" loading="lazy">
+                  <span class="avatar-picker-name">日向 <small>（ひなた）</small></span>
+                  <span class="avatar-picker-tag">アクティブ進行</span>
+                  <span class="avatar-picker-desc">ブレスト・意見出し向き</span>
+                </label>
+              </div>
+              <div class="avatar-picker-option">
+                <input id="announcerAsakura" class="visually-hidden" type="radio" name="announcer_preset" value="asakura">
+                <label for="announcerAsakura" class="avatar-picker-card">
+                  <img class="avatar-picker-thumb" src="/avatars/asakura/idle.png" alt="朝倉" width="72" height="72" loading="lazy">
+                  <span class="avatar-picker-name">朝倉 <small>（あさくら）</small></span>
+                  <span class="avatar-picker-tag">モーニング・定番</span>
+                  <span class="avatar-picker-desc">爽やか・定例会議向き</span>
+                </label>
+              </div>
+              <div class="avatar-picker-option">
+                <input id="announcerMinase" class="visually-hidden" type="radio" name="announcer_preset" value="minase">
+                <label for="announcerMinase" class="avatar-picker-card">
+                  <img class="avatar-picker-thumb" src="/avatars/minase/idle.png" alt="水瀬" width="72" height="72" loading="lazy">
+                  <span class="avatar-picker-name">水瀬 <small>（みなせ）</small></span>
+                  <span class="avatar-picker-tag">スマート進行</span>
+                  <span class="avatar-picker-desc">商談・クライアント向け</span>
+                </label>
+              </div>
+            </div>
+          </fieldset>
+
           <fieldset class="agenda-builder">
             <legend>アジェンダ ＆ 時間配分（この順でアバターが自動進行します）</legend>
             <div class="agenda-builder-toolbar">
@@ -472,11 +505,21 @@
       </div>
 
       <div class="form-group">
+        <label for="announcerPresetSelect">進行アバター（女性アナウンサー）</label>
+        <select id="announcerPresetSelect" name="announcer_preset_drawer">
+          <option value="hinata">日向（ひなた）— アクティブ進行</option>
+          <option value="asakura">朝倉（あさくら）— モーニング・定番</option>
+          <option value="minase">水瀬（みなせ）— スマート進行</option>
+        </select>
+      </div>
+
+      <div class="form-group">
         <label for="avatarModeSelect">アバター表示モード</label>
         <select id="avatarModeSelect" name="avatar_mode">
-          <option value="auto">自動（VRM / 動画 / ビルトイン3D）</option>
-          <option value="3d-builtin">ビルトイン 3D アバター</option>
+          <option value="auto">自動（VRM / 動画 / 女性アナウンサー）</option>
+          <option value="announcer-25d">女性アナウンサー（2.5D・標準）</option>
           <option value="3d-vrm">VRM 3Dモデル（static/models/*.vrm）</option>
+          <option value="3d-builtin">ビルトイン 3D モデル（Three.js）</option>
           <option value="video">カスタム動画（static/videos/*.mp4）</option>
           <option value="svg">軽量 2D SVG</option>
         </select>
