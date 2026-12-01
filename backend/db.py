@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,69 @@ from backend import config
 CATEGORIES = ("decisions", "requests", "waiting_materials", "undecided")
 
 
+def _now_dt() -> datetime:
+    return datetime.now(timezone.utc).astimezone()
+
+
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    return _now_dt().isoformat(timespec="seconds")
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_now_dt().tzinfo)
+        return parsed
+    except ValueError:
+        return None
+
+
+def _warning_threshold_sec(allocated_minutes: int) -> int:
+    if allocated_minutes >= 5:
+        return 120
+    if allocated_minutes >= 3:
+        return 60
+    return 30
+
+
+def _compute_actual_seconds(row: sqlite3.Row, now_dt: datetime) -> int:
+    base = int(row["elapsed_seconds"] or 0)
+    if row["status"] == "in_progress" and not row["paused_at"] and row["started_at"]:
+        started_dt = _parse_iso(row["started_at"])
+        if started_dt is not None:
+            return base + max(0, int((now_dt - started_dt).total_seconds()))
+    return base
+
+
+def _hydrate_agenda_row(row: sqlite3.Row, now_dt: datetime) -> dict[str, Any]:
+    allocated_minutes = int(row["allocated_minutes"])
+    allocated_seconds = allocated_minutes * 60
+    actual_seconds = _compute_actual_seconds(row, now_dt)
+    remaining_seconds = allocated_seconds - actual_seconds
+    return {
+        "id": row["id"],
+        "meeting_id": row["meeting_id"],
+        "order_index": int(row["order_index"]),
+        "title": row["title"],
+        "goal": row["goal"],
+        "allocated_minutes": allocated_minutes,
+        "allocated_seconds": allocated_seconds,
+        "status": row["status"],
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+        "elapsed_seconds": int(row["elapsed_seconds"] or 0),
+        "actual_seconds": actual_seconds,
+        "remaining_seconds": remaining_seconds,
+        "warning_threshold_seconds": _warning_threshold_sec(allocated_minutes),
+        "is_overtime": remaining_seconds <= 0,
+        "is_paused": (row["status"] == "in_progress") and bool(row["paused_at"]),
+        "paused_at": row["paused_at"],
+        "warned_at": row["warned_at"],
+        "overtime_notified_at": row["overtime_notified_at"],
+    }
 
 
 def get_conn() -> sqlite3.Connection:
@@ -77,6 +139,22 @@ def init_db() -> None:
                 success INTEGER NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS meeting_agenda_items (
+                id TEXT PRIMARY KEY,
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                order_index INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                goal TEXT NOT NULL DEFAULT '',
+                allocated_minutes INTEGER NOT NULL DEFAULT 10,
+                status TEXT NOT NULL DEFAULT 'pending',
+                started_at TEXT,
+                ended_at TEXT,
+                elapsed_seconds INTEGER NOT NULL DEFAULT 0,
+                paused_at TEXT,
+                warned_at TEXT,
+                overtime_notified_at TEXT
+            );
             """
         )
 
@@ -98,11 +176,24 @@ def init_db() -> None:
                     mid,
                     pid,
                     "第1回 構成・素材スケジュール打ち合わせ",
-                    "トップページ構成、写真素材の支給スケジュール、お問い合わせフォーム仕様の決定",
+                    "1. トップページ構成の方向性決定(15分) / 2. 写真・ロゴ素材の支給スケジュール確認(15分) / 3. お問い合わせフォーム仕様の決定(15分)",
                     45,
                     now,
                 ),
             )
+            seed_agendas = [
+                ("トップページ構成の方向性決定", "ファーストビューの訴求要素と導線を合意する", 15),
+                ("写真・ロゴ素材の支給スケジュール確認", "支給期限と担当者を確認する", 15),
+                ("お問い合わせフォーム仕様の決定", "必須項目と通知先を確定する", 15),
+            ]
+            for idx, (a_title, a_goal, a_mins) in enumerate(seed_agendas):
+                conn.execute(
+                    """
+                    INSERT INTO meeting_agenda_items (id, meeting_id, order_index, title, goal, allocated_minutes, status)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                    """,
+                    (str(uuid.uuid4()), mid, idx, a_title, a_goal, a_mins),
+                )
 
 
 def list_projects() -> list[dict[str, Any]]:
@@ -159,6 +250,13 @@ def list_meetings(project_id: str | None = None) -> list[dict[str, Any]]:
             GROUP BY meeting_id
             """
         ).fetchall()
+        agenda_count_rows = conn.execute(
+            """
+            SELECT meeting_id, COUNT(*) AS cnt
+            FROM meeting_agenda_items
+            GROUP BY meeting_id
+            """
+        ).fetchall()
 
     counts_by_meeting: dict[str, dict[str, int]] = {}
     for r in board_count_rows:
@@ -170,6 +268,7 @@ def list_meetings(project_id: str | None = None) -> list[dict[str, Any]]:
             counts_by_meeting[mid][cat] = int(r["cnt"])
 
     utterance_counts = {r["meeting_id"]: int(r["cnt"]) for r in utterance_count_rows}
+    agenda_counts = {r["meeting_id"]: int(r["cnt"]) for r in agenda_count_rows}
 
     result: list[dict[str, Any]] = []
     for r in rows:
@@ -177,6 +276,7 @@ def list_meetings(project_id: str | None = None) -> list[dict[str, Any]]:
         mid = item["id"]
         item["board_counts"] = counts_by_meeting.get(mid, {c: 0 for c in CATEGORIES})
         item["utterance_count"] = utterance_counts.get(mid, 0)
+        item["agenda_count"] = agenda_counts.get(mid, 0)
         result.append(item)
     return result
 
@@ -187,9 +287,35 @@ def create_meeting(
     agenda: str,
     duration_minutes: int = 45,
     carry_over: bool = True,
+    agenda_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     mid = str(uuid.uuid4())
     now = _now_iso()
+    normalized_items: list[dict[str, Any]] = []
+    for raw in agenda_items or []:
+        item_title = str(raw.get("title", "")).strip()
+        if not item_title:
+            continue
+        raw_mins = raw.get("allocated_minutes", 10)
+        try:
+            mins = max(1, min(240, int(raw_mins)))
+        except (TypeError, ValueError):
+            mins = 10
+        normalized_items.append(
+            {
+                "title": item_title,
+                "goal": str(raw.get("goal", "")).strip(),
+                "allocated_minutes": mins,
+            }
+        )
+
+    agenda_text = agenda.strip()
+    if not agenda_text and normalized_items:
+        agenda_text = " / ".join(
+            f"{idx + 1}. {it['title']}({it['allocated_minutes']}分)"
+            for idx, it in enumerate(normalized_items)
+        )
+
     with get_conn() as conn:
         prev = conn.execute(
             "SELECT id FROM meetings WHERE project_id = ? ORDER BY started_at DESC LIMIT 1",
@@ -201,8 +327,17 @@ def create_meeting(
             INSERT INTO meetings (id, project_id, title, agenda, duration_minutes, status, started_at)
             VALUES (?, ?, ?, ?, ?, 'active', ?)
             """,
-            (mid, project_id, title.strip(), agenda.strip(), duration_minutes, now),
+            (mid, project_id, title.strip(), agenda_text, duration_minutes, now),
         )
+
+        for idx, it in enumerate(normalized_items):
+            conn.execute(
+                """
+                INSERT INTO meeting_agenda_items (id, meeting_id, order_index, title, goal, allocated_minutes, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (str(uuid.uuid4()), mid, idx, it["title"], it["goal"], it["allocated_minutes"]),
+            )
 
         # 前回会議の未解決項目（素材待ち・未決定事項）を次回へ自動引き継ぎ
         if carry_over and prev is not None:
@@ -222,6 +357,284 @@ def create_meeting(
                     (str(uuid.uuid4()), mid, r["category"], r["content"], prev["id"], now),
                 )
     return get_meeting_detail(mid)
+
+
+def build_agenda_state(meeting_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    now_dt = _now_dt()
+    if conn is None:
+        with get_conn() as own_conn:
+            return build_agenda_state(meeting_id, conn=own_conn)
+
+    rows = conn.execute(
+        "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
+        (meeting_id,),
+    ).fetchall()
+    items = [_hydrate_agenda_row(r, now_dt) for r in rows]
+
+    current_item = next((it for it in items if it["status"] == "in_progress"), None)
+    if current_item is not None:
+        next_item = next(
+            (it for it in items if it["status"] == "pending" and it["order_index"] > current_item["order_index"]),
+            None,
+        ) or next((it for it in items if it["status"] == "pending"), None)
+    else:
+        next_item = next((it for it in items if it["status"] == "pending"), None)
+
+    completed_count = sum(1 for it in items if it["status"] in ("done", "skipped"))
+    total_allocated_minutes = sum(it["allocated_minutes"] for it in items)
+    total_remaining_seconds = sum(
+        max(0, it["remaining_seconds"])
+        for it in items
+        if it["status"] in ("pending", "in_progress")
+    )
+    total_remaining_minutes = math.ceil(total_remaining_seconds / 60) if total_remaining_seconds > 0 else 0
+
+    return {
+        "items": items,
+        "server_now": now_dt.isoformat(timespec="seconds"),
+        "current_item": current_item,
+        "next_item": next_item,
+        "completed_count": completed_count,
+        "total_count": len(items),
+        "total_allocated_minutes": total_allocated_minutes,
+        "total_remaining_minutes": total_remaining_minutes,
+        "has_started": any(it["status"] != "pending" for it in items),
+        "all_done": len(items) > 0 and all(it["status"] in ("done", "skipped") for it in items),
+    }
+
+
+def _finalize_item_row(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    new_status: str,
+    now_dt: datetime,
+    now_iso: str,
+) -> dict[str, Any]:
+    actual_seconds = _compute_actual_seconds(row, now_dt)
+    conn.execute(
+        """
+        UPDATE meeting_agenda_items
+        SET status = ?, elapsed_seconds = ?, ended_at = ?, paused_at = NULL
+        WHERE id = ?
+        """,
+        (new_status, actual_seconds, now_iso, row["id"]),
+    )
+    updated_row = conn.execute(
+        "SELECT * FROM meeting_agenda_items WHERE id = ?",
+        (row["id"],),
+    ).fetchone()
+    return _hydrate_agenda_row(updated_row, now_dt)
+
+
+def start_agenda(
+    meeting_id: str, item_id: str | None = None
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    now_dt = _now_dt()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    previous_item: dict[str, Any] | None = None
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
+            (meeting_id,),
+        ).fetchall()
+        if not rows:
+            raise ValueError("この会議にはアジェンダ項目が登録されていません。")
+
+        target_row: sqlite3.Row | None = None
+        if item_id:
+            target_row = next((r for r in rows if r["id"] == item_id), None)
+            if target_row is None:
+                raise KeyError(f"Agenda item not found: {item_id}")
+        else:
+            target_row = next((r for r in rows if r["status"] == "pending"), None) or rows[0]
+
+        current_row = next((r for r in rows if r["status"] == "in_progress"), None)
+        if current_row is not None and current_row["id"] != target_row["id"]:
+            previous_item = _finalize_item_row(conn, current_row, "done", now_dt, now_iso)
+
+        if target_row["status"] != "in_progress":
+            reset_warnings = target_row["status"] in ("done", "skipped")
+            if reset_warnings:
+                conn.execute(
+                    """
+                    UPDATE meeting_agenda_items
+                    SET status = 'in_progress', started_at = ?, ended_at = NULL, paused_at = NULL,
+                        warned_at = NULL, overtime_notified_at = NULL
+                    WHERE id = ?
+                    """,
+                    (now_iso, target_row["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE meeting_agenda_items
+                    SET status = 'in_progress', started_at = ?, ended_at = NULL, paused_at = NULL
+                    WHERE id = ?
+                    """,
+                    (now_iso, target_row["id"]),
+                )
+        elif target_row["paused_at"]:
+            conn.execute(
+                """
+                UPDATE meeting_agenda_items
+                SET started_at = ?, paused_at = NULL
+                WHERE id = ?
+                """,
+                (now_iso, target_row["id"]),
+            )
+
+        state = build_agenda_state(meeting_id, conn=conn)
+    return state, previous_item, state["current_item"]
+
+
+def advance_agenda(
+    meeting_id: str, skip_current: bool = False
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    now_dt = _now_dt()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    previous_item: dict[str, Any] | None = None
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
+            (meeting_id,),
+        ).fetchall()
+        if not rows:
+            raise ValueError("この会議にはアジェンダ項目が登録されていません。")
+
+        current_row = next((r for r in rows if r["status"] == "in_progress"), None)
+        if current_row is None:
+            return start_agenda(meeting_id, None)
+
+        new_status = "skipped" if skip_current else "done"
+        previous_item = _finalize_item_row(conn, current_row, new_status, now_dt, now_iso)
+
+        next_row = next(
+            (r for r in rows if r["status"] == "pending" and r["order_index"] > current_row["order_index"]),
+            None,
+        ) or next((r for r in rows if r["status"] == "pending"), None)
+
+        if next_row is not None:
+            conn.execute(
+                """
+                UPDATE meeting_agenda_items
+                SET status = 'in_progress', started_at = ?, ended_at = NULL, paused_at = NULL
+                WHERE id = ?
+                """,
+                (now_iso, next_row["id"]),
+            )
+
+        state = build_agenda_state(meeting_id, conn=conn)
+    return state, previous_item, state["current_item"]
+
+
+def toggle_pause_agenda(meeting_id: str) -> tuple[dict[str, Any], bool]:
+    now_dt = _now_dt()
+    now_iso = now_dt.isoformat(timespec="seconds")
+
+    with get_conn() as conn:
+        current_row = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? AND status = 'in_progress' LIMIT 1",
+            (meeting_id,),
+        ).fetchone()
+        if current_row is None:
+            raise ValueError("現在進行中のアジェンダがありません。")
+
+        if current_row["paused_at"] is None:
+            actual_seconds = _compute_actual_seconds(current_row, now_dt)
+            conn.execute(
+                """
+                UPDATE meeting_agenda_items
+                SET elapsed_seconds = ?, paused_at = ?
+                WHERE id = ?
+                """,
+                (actual_seconds, now_iso, current_row["id"]),
+            )
+            is_paused = True
+        else:
+            conn.execute(
+                """
+                UPDATE meeting_agenda_items
+                SET started_at = ?, paused_at = NULL
+                WHERE id = ?
+                """,
+                (now_iso, current_row["id"]),
+            )
+            is_paused = False
+
+        state = build_agenda_state(meeting_id, conn=conn)
+    return state, is_paused
+
+
+def extend_agenda_item(
+    meeting_id: str, item_id: str | None, add_minutes: int
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    now_dt = _now_dt()
+    with get_conn() as conn:
+        if item_id:
+            target_row = conn.execute(
+                "SELECT * FROM meeting_agenda_items WHERE id = ? AND meeting_id = ?",
+                (item_id, meeting_id),
+            ).fetchone()
+        else:
+            target_row = conn.execute(
+                "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? AND status = 'in_progress' LIMIT 1",
+                (meeting_id,),
+            ).fetchone()
+
+        if target_row is None:
+            raise ValueError("延長対象のアジェンダが見つかりません。")
+
+        new_alloc = max(1, min(240, int(target_row["allocated_minutes"]) + int(add_minutes)))
+        actual_seconds = _compute_actual_seconds(target_row, now_dt)
+        new_remaining = new_alloc * 60 - actual_seconds
+        threshold = _warning_threshold_sec(new_alloc)
+
+        new_overtime = None if new_remaining > 0 else target_row["overtime_notified_at"]
+        new_warned = None if new_remaining > threshold else target_row["warned_at"]
+
+        conn.execute(
+            """
+            UPDATE meeting_agenda_items
+            SET allocated_minutes = ?, warned_at = ?, overtime_notified_at = ?
+            WHERE id = ?
+            """,
+            (new_alloc, new_warned, new_overtime, target_row["id"]),
+        )
+        state = build_agenda_state(meeting_id, conn=conn)
+        updated_item = next(it for it in state["items"] if it["id"] == target_row["id"])
+    return state, updated_item
+
+
+def claim_agenda_notification(
+    meeting_id: str, item_id: str, event_type: str
+) -> dict[str, Any] | None:
+    if event_type == "warning":
+        col = "warned_at"
+    elif event_type == "overtime":
+        col = "overtime_notified_at"
+    else:
+        raise ValueError(f"Unsupported event_type: {event_type}")
+
+    now_dt = _now_dt()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE meeting_agenda_items
+            SET {col} = ?
+            WHERE id = ? AND meeting_id = ? AND status = 'in_progress' AND paused_at IS NULL AND {col} IS NULL
+            """,
+            (now_iso, item_id, meeting_id),
+        )
+        if cur.rowcount != 1:
+            return None
+        row = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE id = ?",
+            (item_id,),
+        ).fetchone()
+        return _hydrate_agenda_row(row, now_dt) if row is not None else None
 
 
 def get_meeting_detail(meeting_id: str) -> dict[str, Any]:
@@ -246,6 +659,7 @@ def get_meeting_detail(meeting_id: str) -> dict[str, Any]:
             "SELECT * FROM board_items WHERE meeting_id = ? ORDER BY updated_at ASC",
             (meeting_id,),
         ).fetchall()
+        agenda_state = build_agenda_state(meeting_id, conn=conn)
 
     board: dict[str, list[dict[str, Any]]] = {c: [] for c in CATEGORIES}
     for r in b_rows:
@@ -265,6 +679,7 @@ def get_meeting_detail(meeting_id: str) -> dict[str, Any]:
         "meeting": dict(m),
         "utterances": [dict(u) for u in u_rows],
         "board": board,
+        "agenda_state": agenda_state,
     }
 
 
@@ -378,9 +793,29 @@ def delete_board_item(meeting_id: str, item_id: str) -> dict[str, list[dict[str,
     return get_meeting_detail(meeting_id)["board"]
 
 
-def complete_meeting_summary(meeting_id: str, summary_markdown: str) -> None:
-    now = _now_iso()
+def finalize_active_agenda_items(meeting_id: str) -> dict[str, Any]:
+    now_dt = _now_dt()
+    now_iso = now_dt.isoformat(timespec="seconds")
     with get_conn() as conn:
+        active_rows = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? AND status = 'in_progress'",
+            (meeting_id,),
+        ).fetchall()
+        for row in active_rows:
+            _finalize_item_row(conn, row, "done", now_dt, now_iso)
+        return build_agenda_state(meeting_id, conn=conn)
+
+
+def complete_meeting_summary(meeting_id: str, summary_markdown: str) -> None:
+    now_dt = _now_dt()
+    now = now_dt.isoformat(timespec="seconds")
+    with get_conn() as conn:
+        active_rows = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? AND status = 'in_progress'",
+            (meeting_id,),
+        ).fetchall()
+        for row in active_rows:
+            _finalize_item_row(conn, row, "done", now_dt, now)
         conn.execute(
             """
             UPDATE meetings

@@ -25,6 +25,47 @@ export interface Utterance {
   created_at: string;
 }
 
+export interface AgendaItemInput {
+  title: string;
+  allocated_minutes: number;
+  goal: string;
+}
+
+export interface AgendaItem {
+  id: string;
+  meeting_id: string;
+  order_index: number;
+  title: string;
+  goal: string;
+  allocated_minutes: number;
+  allocated_seconds: number;
+  status: "pending" | "in_progress" | "done" | "skipped";
+  started_at: string | null;
+  ended_at: string | null;
+  elapsed_seconds: number;
+  actual_seconds: number;
+  remaining_seconds: number;
+  warning_threshold_seconds: number;
+  is_overtime: boolean;
+  is_paused: boolean;
+  paused_at: string | null;
+  warned_at: string | null;
+  overtime_notified_at: string | null;
+}
+
+export interface AgendaState {
+  items: AgendaItem[];
+  server_now: string;
+  current_item: AgendaItem | null;
+  next_item: AgendaItem | null;
+  completed_count: number;
+  total_count: number;
+  total_allocated_minutes: number;
+  total_remaining_minutes: number;
+  has_started: boolean;
+  all_done: boolean;
+}
+
 export interface MeetingSummaryInfo {
   id: string;
   project_id: string;
@@ -39,6 +80,7 @@ export interface MeetingSummaryInfo {
   ended_at?: string | null;
   board_counts?: BoardCounts;
   utterance_count?: number;
+  agenda_count?: number;
 }
 
 export async function apiJson<T>(path: string, options: RequestInit = {}): Promise<T> {

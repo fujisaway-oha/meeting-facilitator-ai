@@ -99,12 +99,48 @@ class CreateProjectRequest(BaseModel):
     client_name: str = ""
 
 
+class AgendaItemInput(BaseModel):
+    title: str
+    allocated_minutes: int = 10
+    goal: str = ""
+
+
 class CreateMeetingRequest(BaseModel):
     project_id: str
     title: str
     agenda: str = ""
     duration_minutes: int = 45
     carry_over: bool = True
+    agenda_items: list[AgendaItemInput] = []
+
+
+class AgendaStartRequest(BaseModel):
+    item_id: str | None = None
+    speak: bool = True
+    model: str | None = None
+    use_mock: bool = False
+
+
+class AgendaAdvanceRequest(BaseModel):
+    skip_current: bool = False
+    speak: bool = True
+    model: str | None = None
+    use_mock: bool = False
+
+
+class AgendaExtendRequest(BaseModel):
+    item_id: str | None = None
+    add_minutes: int = 5
+    speak: bool = False
+    model: str | None = None
+    use_mock: bool = False
+
+
+class AgendaAutoNotifyRequest(BaseModel):
+    item_id: str
+    event_type: str
+    model: str | None = None
+    use_mock: bool = False
 
 
 class UtteranceRequest(BaseModel):
@@ -203,12 +239,26 @@ def api_list_meetings(project_id: str | None = None) -> dict[str, Any]:
 def api_create_meeting(body: CreateMeetingRequest) -> dict[str, Any]:
     if not body.title.strip():
         raise HTTPException(status_code=400, detail="会議タイトルを入力してください。")
+    serialized_items: list[dict[str, Any]] = []
+    for item in body.agenda_items:
+        if not item.title.strip():
+            continue
+        if item.allocated_minutes < 1 or item.allocated_minutes > 240:
+            raise HTTPException(status_code=400, detail="議題の配分時間は1〜240分で入力してください。")
+        serialized_items.append(
+            {
+                "title": item.title.strip(),
+                "allocated_minutes": item.allocated_minutes,
+                "goal": item.goal.strip(),
+            }
+        )
     return db.create_meeting(
         project_id=body.project_id,
         title=body.title,
         agenda=body.agenda,
         duration_minutes=body.duration_minutes,
         carry_over=body.carry_over,
+        agenda_items=serialized_items,
     )
 
 
@@ -242,11 +292,162 @@ async def _process_utterance_and_scribe(
         detail["board"],
         model,
         use_mock,
+        detail["agenda_state"],
     )
     updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
     await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
     return {"utterance": utterance, "board": updated_board}
+
+
+async def _run_agenda_speech(
+    meeting_id: str,
+    detail: dict[str, Any],
+    agenda_state: dict[str, Any],
+    remaining_minutes: int,
+    agenda_event: str,
+    event_meta: dict[str, Any] | None,
+    model: str | None,
+    use_mock: bool,
+) -> dict[str, Any]:
+    await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
+    res = await asyncio.to_thread(
+        agents.run_facilitator,
+        meeting_id,
+        detail["meeting"]["agenda"],
+        detail["utterances"],
+        detail["board"],
+        remaining_minutes,
+        "",
+        model,
+        use_mock,
+        agenda_state,
+        agenda_event,
+        event_meta,
+    )
+    wav_name = await asyncio.to_thread(audio.synthesize_voicevox, res["spoken_message"])
+    audio_url = f"/api/audio/{wav_name}" if wav_name else None
+    speak_payload = {
+        "spoken_message": res["spoken_message"],
+        "next_focus": res["next_focus"],
+        "audio_url": audio_url,
+        "model": res["model"],
+    }
+    await ws_manager.broadcast(meeting_id, "facilitator.speak", speak_payload)
+    return speak_payload
+
+
+async def _execute_summarize_flow(
+    meeting_id: str,
+    detail: dict[str, Any],
+    model: str | None,
+    use_mock: bool,
+    user_text: str | None = None,
+    utterance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    final_agenda_state = db.finalize_active_agenda_items(meeting_id)
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": final_agenda_state})
+
+    sum_res = await asyncio.to_thread(
+        agents.run_summarizer,
+        meeting_id,
+        detail["meeting"]["title"],
+        detail["meeting"]["agenda"],
+        detail["utterances"],
+        detail["board"],
+        model,
+        use_mock,
+        final_agenda_state,
+    )
+    db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
+    audio.cleanup_audio_cache()
+    wav_name = await asyncio.to_thread(audio.synthesize_voicevox, sum_res["spoken_closing"])
+    audio_url = f"/api/audio/{wav_name}" if wav_name else None
+
+    payload: dict[str, Any] = {
+        "skipped": False,
+        "is_summary": True,
+        "spoken_closing": sum_res["spoken_closing"],
+        "spoken_message": sum_res["spoken_closing"],
+        "next_focus": "会議の締め・確定議事録を表示中",
+        "next_actions": sum_res["next_actions"],
+        "markdown_report": sum_res["markdown_report"],
+        "audio_url": audio_url,
+        "board": detail["board"],
+        "agenda_state": final_agenda_state,
+        "model": sum_res["model"],
+    }
+    if user_text is not None:
+        payload["transcribed_text"] = user_text
+    if utterance is not None:
+        payload["utterance"] = utterance
+
+    await ws_manager.broadcast(
+        meeting_id,
+        "meeting.completed",
+        {"meeting_id": meeting_id, "summary_markdown": sum_res["markdown_report"]},
+    )
+    await ws_manager.broadcast(
+        meeting_id,
+        "facilitator.speak",
+        {
+            "spoken_message": sum_res["spoken_closing"],
+            "next_focus": "会議の締め・まとめ完了",
+            "audio_url": audio_url,
+            "model": sum_res["model"],
+        },
+    )
+    return payload
+
+
+async def _execute_agenda_voice_command(
+    meeting_id: str,
+    detail: dict[str, Any],
+    cmd: str,
+    extend_minutes: int,
+    remaining_minutes: int,
+    model: str | None,
+    use_mock: bool,
+    user_text: str,
+    utterance: dict[str, Any],
+) -> dict[str, Any]:
+    if cmd == "start_agenda":
+        state, prev_item, cur_item = db.start_agenda(meeting_id, None)
+        agenda_event = "transition" if prev_item else "start"
+        event_meta = {"previous_item": prev_item, "item": cur_item}
+    elif cmd == "next_agenda":
+        state, prev_item, cur_item = db.advance_agenda(meeting_id, skip_current=False)
+        agenda_event = "transition" if cur_item else "all_done"
+        event_meta = {"previous_item": prev_item, "item": cur_item}
+    else:
+        state, updated_item = db.extend_agenda_item(meeting_id, None, extend_minutes)
+        agenda_event = "extend"
+        event_meta = {"item": updated_item, "add_minutes": extend_minutes}
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    eff_remaining = state["total_remaining_minutes"] if state.get("total_count") else remaining_minutes
+    speech = await _run_agenda_speech(
+        meeting_id,
+        detail,
+        state,
+        eff_remaining or remaining_minutes,
+        agenda_event,
+        event_meta,
+        model,
+        use_mock,
+    )
+    return {
+        "skipped": False,
+        "is_summary": False,
+        "transcribed_text": user_text,
+        "utterance": utterance,
+        "spoken_message": speech["spoken_message"],
+        "next_focus": speech["next_focus"],
+        "audio_url": speech["audio_url"],
+        "board": detail["board"],
+        "agenda_state": state,
+        "model": speech["model"],
+    }
 
 
 @app.post("/api/meetings/{meeting_id}/utterances", dependencies=[Depends(auth.require_auth)])
@@ -340,40 +541,33 @@ async def api_voice_chat(
         if agents.is_close_meeting_request(user_text):
             utterance = db.add_utterance(meeting_id, text=user_text, speaker="進行指示", source="stt")
             await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
-            sum_res = await asyncio.to_thread(
-                agents.run_summarizer,
+            detail = db.get_meeting_detail(meeting_id)
+            return await _execute_summarize_flow(
                 meeting_id,
-                detail["meeting"]["title"],
-                detail["meeting"]["agenda"],
-                detail["utterances"],
-                detail["board"],
+                detail,
                 model or None,
                 use_mock,
+                user_text=user_text,
+                utterance=utterance,
             )
-            db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
-            audio.cleanup_audio_cache()
-            wav_name = await asyncio.to_thread(audio.synthesize_voicevox, sum_res["spoken_closing"])
-            audio_url = f"/api/audio/{wav_name}" if wav_name else None
-            payload = {
-                "skipped": False,
-                "is_summary": True,
-                "transcribed_text": user_text,
-                "utterance": utterance,
-                "spoken_message": sum_res["spoken_closing"],
-                "next_focus": "会議の締め・確定議事録を表示中",
-                "next_actions": sum_res["next_actions"],
-                "markdown_report": sum_res["markdown_report"],
-                "audio_url": audio_url,
-                "board": detail["board"],
-                "model": sum_res["model"],
-            }
-            await ws_manager.broadcast(
-                meeting_id,
-                "meeting.completed",
-                {"meeting_id": meeting_id, "summary_markdown": sum_res["markdown_report"]},
+
+        # 声で「会議を始めて」「次の議題へ」「5分延長して」等のアジェンダ操作が指示された場合
+        cmd, cmd_minutes = agents.detect_agenda_voice_command(user_text)
+        if cmd is not None and detail["agenda_state"]["total_count"] > 0:
+            utterance = db.add_utterance(meeting_id, text=user_text, speaker="進行指示", source="stt")
+            await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
+            detail = db.get_meeting_detail(meeting_id)
+            return await _execute_agenda_voice_command(
+                meeting_id=meeting_id,
+                detail=detail,
+                cmd=cmd,
+                extend_minutes=cmd_minutes or 5,
+                remaining_minutes=remaining_minutes,
+                model=model or None,
+                use_mock=use_mock,
+                user_text=user_text,
+                utterance=utterance,
             )
-            await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
-            return payload
 
         utterance = db.add_utterance(meeting_id, text=user_text, speaker="音声対話", source="stt")
         await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
@@ -389,44 +583,32 @@ async def api_voice_chat(
             remaining_minutes,
             model or None,
             use_mock,
+            detail["agenda_state"],
         )
 
         # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合もまとめ役へ引き継ぐ
         if turn.get("action") == "summarize":
-            sum_res = await asyncio.to_thread(
-                agents.run_summarizer,
+            return await _execute_summarize_flow(
                 meeting_id,
-                detail["meeting"]["title"],
-                detail["meeting"]["agenda"],
-                detail["utterances"],
-                detail["board"],
+                detail,
                 model or None,
                 use_mock,
+                user_text=user_text,
+                utterance=utterance,
             )
-            db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
-            audio.cleanup_audio_cache()
-            wav_name = await asyncio.to_thread(audio.synthesize_voicevox, sum_res["spoken_closing"])
-            audio_url = f"/api/audio/{wav_name}" if wav_name else None
-            payload = {
-                "skipped": False,
-                "is_summary": True,
-                "transcribed_text": user_text,
-                "utterance": utterance,
-                "spoken_message": sum_res["spoken_closing"],
-                "next_focus": "会議の締め・確定議事録を表示中",
-                "next_actions": sum_res["next_actions"],
-                "markdown_report": sum_res["markdown_report"],
-                "audio_url": audio_url,
-                "board": detail["board"],
-                "model": sum_res["model"],
-            }
-            await ws_manager.broadcast(
-                meeting_id,
-                "meeting.completed",
-                {"meeting_id": meeting_id, "summary_markdown": sum_res["markdown_report"]},
+
+        if turn.get("action") in ("start_agenda", "next_agenda", "extend_agenda") and detail["agenda_state"]["total_count"] > 0:
+            return await _execute_agenda_voice_command(
+                meeting_id=meeting_id,
+                detail=detail,
+                cmd=str(turn["action"]),
+                extend_minutes=int(turn.get("extend_minutes") or 5),
+                remaining_minutes=remaining_minutes,
+                model=model or None,
+                use_mock=use_mock,
+                user_text=user_text,
+                utterance=utterance,
             )
-            await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
-            return payload
 
         updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
         await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
@@ -442,6 +624,7 @@ async def api_voice_chat(
             "next_focus": turn["next_focus"],
             "audio_url": audio_url,
             "board": updated_board,
+            "agenda_state": detail["agenda_state"],
             "model": turn["model"],
         }
         await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
@@ -476,22 +659,172 @@ async def api_delete_board_item(meeting_id: str, item_id: str) -> dict[str, Any]
     return {"board": board}
 
 
+# --- Agenda Timekeeper ---
+@app.post("/api/meetings/{meeting_id}/agenda/start", dependencies=[Depends(auth.require_auth)])
+async def api_agenda_start(meeting_id: str, body: AgendaStartRequest) -> dict[str, Any]:
+    detail = _ensure_meeting_active(meeting_id)
+    try:
+        state, prev_item, cur_item = db.start_agenda(meeting_id, body.item_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    if not body.speak:
+        return {"agenda_state": state}
+
+    agenda_event = "transition" if prev_item else "start"
+    try:
+        speech = await _run_agenda_speech(
+            meeting_id=meeting_id,
+            detail=detail,
+            agenda_state=state,
+            remaining_minutes=state["total_remaining_minutes"] or detail["meeting"]["duration_minutes"],
+            agenda_event=agenda_event,
+            event_meta={"previous_item": prev_item, "item": cur_item},
+            model=body.model,
+            use_mock=body.use_mock,
+        )
+        return {"agenda_state": state, **speech}
+    except Exception as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/meetings/{meeting_id}/agenda/next", dependencies=[Depends(auth.require_auth)])
+async def api_agenda_next(meeting_id: str, body: AgendaAdvanceRequest) -> dict[str, Any]:
+    detail = _ensure_meeting_active(meeting_id)
+    try:
+        state, prev_item, cur_item = db.advance_agenda(meeting_id, skip_current=body.skip_current)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    if not body.speak:
+        return {"agenda_state": state}
+
+    agenda_event = "transition" if cur_item else "all_done"
+    try:
+        speech = await _run_agenda_speech(
+            meeting_id=meeting_id,
+            detail=detail,
+            agenda_state=state,
+            remaining_minutes=state["total_remaining_minutes"] or 5,
+            agenda_event=agenda_event,
+            event_meta={"previous_item": prev_item, "item": cur_item},
+            model=body.model,
+            use_mock=body.use_mock,
+        )
+        return {"agenda_state": state, **speech}
+    except Exception as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/meetings/{meeting_id}/agenda/pause-toggle", dependencies=[Depends(auth.require_auth)])
+async def api_agenda_pause_toggle(meeting_id: str) -> dict[str, Any]:
+    _ensure_meeting_active(meeting_id)
+    try:
+        state, is_paused = db.toggle_pause_agenda(meeting_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    return {"agenda_state": state, "is_paused": is_paused}
+
+
+@app.post("/api/meetings/{meeting_id}/agenda/extend", dependencies=[Depends(auth.require_auth)])
+async def api_agenda_extend(meeting_id: str, body: AgendaExtendRequest) -> dict[str, Any]:
+    detail = _ensure_meeting_active(meeting_id)
+    if body.add_minutes < 1 or body.add_minutes > 120:
+        raise HTTPException(status_code=400, detail="延長時間は1〜120分で指定してください。")
+    try:
+        state, updated_item = db.extend_agenda_item(meeting_id, body.item_id, body.add_minutes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    if not body.speak:
+        return {"agenda_state": state}
+
+    try:
+        speech = await _run_agenda_speech(
+            meeting_id=meeting_id,
+            detail=detail,
+            agenda_state=state,
+            remaining_minutes=state["total_remaining_minutes"] or body.add_minutes,
+            agenda_event="extend",
+            event_meta={"item": updated_item, "add_minutes": body.add_minutes},
+            model=body.model,
+            use_mock=body.use_mock,
+        )
+        return {"agenda_state": state, **speech}
+    except Exception as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/meetings/{meeting_id}/agenda/auto-notify", dependencies=[Depends(auth.require_auth)])
+async def api_agenda_auto_notify(meeting_id: str, body: AgendaAutoNotifyRequest) -> dict[str, Any]:
+    detail = _ensure_meeting_active(meeting_id)
+    if body.event_type not in ("warning", "overtime"):
+        raise HTTPException(status_code=400, detail="event_type は warning または overtime のみ指定可能です。")
+
+    claimed = db.claim_agenda_notification(meeting_id, body.item_id, body.event_type)
+    state = db.build_agenda_state(meeting_id)
+    if claimed is None:
+        return {"triggered": False, "agenda_state": state}
+
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": state})
+    try:
+        speech = await _run_agenda_speech(
+            meeting_id=meeting_id,
+            detail=detail,
+            agenda_state=state,
+            remaining_minutes=state["total_remaining_minutes"] or 5,
+            agenda_event=body.event_type,
+            event_meta={"item": claimed},
+            model=body.model,
+            use_mock=body.use_mock,
+        )
+        return {
+            "triggered": True,
+            "event_type": body.event_type,
+            "agenda_state": state,
+            **speech,
+        }
+    except Exception as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 # --- Facilitator & Summarizer ---
 @app.post("/api/meetings/{meeting_id}/facilitate", dependencies=[Depends(auth.require_auth)])
 async def api_facilitate(meeting_id: str, body: FacilitateRequest) -> dict[str, Any]:
-    detail = db.get_meeting_detail(meeting_id)
+    try:
+        detail = db.get_meeting_detail(meeting_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="会議が見つかりません。")
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
     try:
+        agenda_state = detail["agenda_state"]
+        eff_remaining = (
+            agenda_state["total_remaining_minutes"]
+            if agenda_state.get("has_started") and agenda_state.get("total_count", 0) > 0
+            else body.remaining_minutes
+        )
         res = await asyncio.to_thread(
             agents.run_facilitator,
             meeting_id,
             detail["meeting"]["agenda"],
             detail["utterances"],
             detail["board"],
-            body.remaining_minutes,
+            eff_remaining,
             body.question,
             body.model,
             body.use_mock,
+            agenda_state,
         )
         wav_name = await asyncio.to_thread(audio.synthesize_voicevox, res["spoken_message"])
         audio_url = f"/api/audio/{wav_name}" if wav_name else None
@@ -513,39 +846,12 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, An
     detail = _ensure_meeting_active(meeting_id)
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
     try:
-        res = await asyncio.to_thread(
-            agents.run_summarizer,
-            meeting_id,
-            detail["meeting"]["title"],
-            detail["meeting"]["agenda"],
-            detail["utterances"],
-            detail["board"],
-            body.model,
-            body.use_mock,
+        return await _execute_summarize_flow(
+            meeting_id=meeting_id,
+            detail=detail,
+            model=body.model,
+            use_mock=body.use_mock,
         )
-        db.complete_meeting_summary(meeting_id, res["markdown_report"])
-        audio.cleanup_audio_cache()
-        wav_name = await asyncio.to_thread(audio.synthesize_voicevox, res["spoken_closing"])
-        audio_url = f"/api/audio/{wav_name}" if wav_name else None
-        payload = {
-            "spoken_closing": res["spoken_closing"],
-            "next_actions": res["next_actions"],
-            "markdown_report": res["markdown_report"],
-            "audio_url": audio_url,
-            "model": res["model"],
-        }
-        await ws_manager.broadcast(
-            meeting_id,
-            "meeting.completed",
-            {"meeting_id": meeting_id, "summary_markdown": res["markdown_report"]},
-        )
-        await ws_manager.broadcast(meeting_id, "facilitator.speak", {
-            "spoken_message": res["spoken_closing"],
-            "next_focus": "会議のまとめ完了",
-            "audio_url": audio_url,
-            "model": res["model"],
-        })
-        return payload
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=502, detail=str(exc))

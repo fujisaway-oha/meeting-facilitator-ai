@@ -88,15 +88,6 @@
             >
           </div>
 
-          <div class="form-group">
-            <label for="lobbyMeetingAgenda">本日のアジェンダ・会議概要</label>
-            <textarea
-              id="lobbyMeetingAgenda"
-              name="agenda"
-              placeholder="本日の議題や決めたいゴールを入力"
-            >前回の未決定事項の解消とトップページデザイン案の確認</textarea>
-          </div>
-
           <fieldset class="duration-fieldset">
             <legend>ミーティング予定時間（会議ステージの残り時間目安へ連動）</legend>
             <div class="duration-options">
@@ -118,6 +109,34 @@
               </div>
             </div>
           </fieldset>
+
+          <fieldset class="agenda-builder">
+            <legend>アジェンダ ＆ 時間配分（この順でアバターが自動進行します）</legend>
+            <div class="agenda-builder-toolbar">
+              <span id="agendaTotalBadge" class="agenda-total-badge" role="status" aria-live="polite">合計 45分 / 予定 45分</span>
+              <div class="agenda-toolbar-actions">
+                <button id="agendaDistributeBtn" type="button" class="btn-mini-dark">⚖️ 均等配分</button>
+                <button id="agendaTemplateBtn" type="button" class="btn-mini-dark">📋 定番テンプレ</button>
+              </div>
+            </div>
+            <ol id="lobbyAgendaList" class="agenda-builder-list" aria-label="登録アジェンダ一覧"></ol>
+            <div class="agenda-builder-footer">
+              <button id="addAgendaRowBtn" type="button" class="btn-secondary-dark">＋ 議題を追加</button>
+              <button id="insertCarryOverAgendaBtn" type="button" class="btn-mini-accent" hidden>＋ 前回持ち越し確認を先頭へ</button>
+            </div>
+          </fieldset>
+
+          <details class="agenda-note-details">
+            <summary>会議全体の補足メモ（任意）</summary>
+            <div class="form-group">
+              <label for="lobbyMeetingAgenda">会議概要・補足メモ</label>
+              <textarea
+                id="lobbyMeetingAgenda"
+                name="agenda"
+                placeholder="会議の前提や特に気をつけたいゴールがあれば入力"
+              ></textarea>
+            </div>
+          </details>
 
           <label class="carryover-callout" for="lobbyCarryOverCheck">
             <input id="lobbyCarryOverCheck" name="carry_over" type="checkbox" checked>
@@ -194,14 +213,56 @@
         </div>
       </aside>
 
-      <!-- 左側余白：直近の文字起こし（最新4件） -->
-      <aside class="hud-left-transcript" aria-label="直近の会話文字起こし">
-        <div class="recent-transcript-header">
-          <span>💬 直近の会話文字起こし</span>
-          <button id="inlineOpenLogBtn" type="button" class="hud-link-btn">全文ログ</button>
-        </div>
-        <ol id="recentTranscriptList" class="recent-transcript-list"></ol>
-      </aside>
+      <!-- 左側余白：アジェンダ進行カード ＋ 直近の文字起こし（最新4件） -->
+      <div class="hud-left-column">
+        <section id="hudAgendaCard" class="hud-agenda-card" aria-label="アジェンダ進行状況" hidden>
+          <div class="agenda-card-header">
+            <div class="agenda-card-title-row">
+              <span class="agenda-card-label">🗓️ アジェンダ</span>
+              <span id="agendaStepBadge" class="agenda-step-badge">0 / 0</span>
+            </div>
+            <div class="agenda-card-header-actions">
+              <label class="agenda-auto-toggle" for="autoFacilitateCheck">
+                <input id="autoFacilitateCheck" type="checkbox" checked>
+                <span>自動声かけ</span>
+              </label>
+              <button id="hudOpenAgendaBtn" type="button" class="hud-link-btn">一覧</button>
+            </div>
+          </div>
+
+          <p id="agendaCurrentTitle" class="agenda-current-title">会議開始前</p>
+          <p id="agendaCurrentGoal" class="agenda-current-goal" hidden></p>
+
+          <progress id="agendaProgressBar" class="agenda-progress" max="100" value="0" aria-label="現在議題の経過時間"></progress>
+
+          <div class="agenda-time-row">
+            <span id="agendaTimeRemaining" class="agenda-time-value">待機中</span>
+            <span id="agendaTimeAllocated" class="agenda-time-meta"></span>
+          </div>
+
+          <div class="agenda-controls-row">
+            <button id="agendaStartBtn" type="button" class="btn-primary btn-agenda-start">
+              ▶ 会議を開始（アバター案内）
+            </button>
+            <div id="agendaRunningControls" class="agenda-running-controls" hidden>
+              <button id="agendaPauseBtn" type="button" class="btn-mini-dark">⏸ 一時停止</button>
+              <button id="agendaExtendBtn" type="button" class="btn-mini-dark">＋5分</button>
+              <button id="agendaNextBtn" type="button" class="btn-agenda-next">次へ ▶</button>
+            </div>
+          </div>
+
+          <p id="agendaNextPreview" class="agenda-next-preview" hidden></p>
+          <span id="agendaLiveStatus" class="visually-hidden" role="status" aria-live="polite"></span>
+        </section>
+
+        <aside class="hud-left-transcript" aria-label="直近の会話文字起こし">
+          <div class="recent-transcript-header">
+            <span>💬 直近の会話文字起こし</span>
+            <button id="inlineOpenLogBtn" type="button" class="hud-link-btn">全文ログ</button>
+          </div>
+          <ol id="recentTranscriptList" class="recent-transcript-list"></ol>
+        </aside>
+      </div>
     </div>
 
     <!-- 下部中央：AI字幕＋コンパクト通話ドック（単一縦積みFlexコンテナで重なりを構造的に防止） -->
@@ -237,6 +298,9 @@
         <span class="dock-divider" aria-hidden="true"></span>
 
         <div class="dock-group">
+          <button id="openAgendaDrawerBtn" type="button" class="dock-btn">
+            🗓️ アジェンダ
+          </button>
           <button id="openBoardDrawerBtn" type="button" class="dock-btn">
             📋 ボード
           </button>
@@ -381,6 +445,21 @@
         <button id="soundToggleBtn" type="button" class="btn-secondary-dark" aria-pressed="true">🔊 音声読み上げ ON</button>
         <button id="logoutBtn" type="button" class="btn-danger-outline">ログアウト</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- DRW-04: 半透明サイドドロワー④ アジェンダタイムライン -->
+  <dialog id="agendaDrawer" class="glass-drawer glass-drawer-narrow" closedby="any" aria-labelledby="agendaDrawerTitle">
+    <div class="drawer-inner">
+      <header class="drawer-header">
+        <div>
+          <h2 id="agendaDrawerTitle">🗓️ アジェンダ ＆ 時間配分</h2>
+          <p id="agendaDrawerSummary" class="drawer-subtext">議題一覧と進行状況</p>
+        </div>
+        <form method="dialog"><button value="close" class="btn-close-drawer" aria-label="閉じる">✕</button></form>
+      </header>
+
+      <ol id="agendaDrawerList" class="agenda-drawer-list"></ol>
     </div>
   </dialog>
 
