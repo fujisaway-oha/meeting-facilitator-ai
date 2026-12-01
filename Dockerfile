@@ -1,7 +1,7 @@
 # Stage 1: Frontend (Vite + TypeScript) ビルド
 FROM node:22-slim AS frontend-builder
 WORKDIR /frontend
-COPY frontend/package.json ./
+COPY frontend/package*.json ./
 RUN npm install
 COPY frontend/ ./
 RUN npm run build
@@ -23,7 +23,7 @@ COPY backend/ /app/backend/
 COPY config/ /app/config/
 COPY --from=frontend-builder /frontend/dist /app/frontend_dist
 
-RUN mkdir -p /app/data /app/videos
+RUN mkdir -p /app/data /app/videos /app/models
 
 EXPOSE 8000
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

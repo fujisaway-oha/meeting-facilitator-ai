@@ -22,6 +22,7 @@ services:
       - ./data:/app/data
       - ./config:/app/config:ro
       - ./static/videos:/app/videos:ro
+      - ./static/models:/app/models:ro
     depends_on:
       - voicevox
     restart: unless-stopped

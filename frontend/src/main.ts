@@ -9,10 +9,18 @@ import {
   type ProjectInfo,
   type Utterance,
 } from "./api/client";
-import { HybridVideoSvgAvatarRenderer } from "./avatar/AvatarRenderer";
+import {
+  ACTIVE_AVATAR_MODE_LABELS,
+  ANNOUNCER_PRESETS,
+  Hybrid3DAvatarRenderer,
+  type AnnouncerPresetId,
+  type AvatarRenderMode,
+} from "./avatar/AvatarRenderer";
 
 const ECHO_TAIL_GUARD_MS = 300;
 const RECENT_HUD_COUNT = 4;
+const AVATAR_MODE_STORAGE_KEY = "meeting_ai_avatar_mode";
+const ANNOUNCER_PRESET_STORAGE_KEY = "meeting_ai_announcer_preset";
 
 const SAMPLES = [
   { speaker: "クライアント", text: "スマホ表示のとき、画面下部に予約ボタンを固定したいです。" },
@@ -27,11 +35,24 @@ function $<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
-const avatar = new HybridVideoSvgAvatarRenderer((label, state) => {
-  const pill = document.getElementById("avatarStatePill");
-  if (pill) pill.textContent = label;
-  updateHintVisibility(state);
-});
+const avatar = new Hybrid3DAvatarRenderer(
+  (label, state) => {
+    const pill = document.getElementById("avatarStatePill");
+    if (pill) pill.textContent = label;
+    updateHintVisibility(state);
+  },
+  (activeMode) => {
+    const statusEl = document.getElementById("avatarModeStatus");
+    if (statusEl) {
+      statusEl.textContent = `現在の表示: ${ACTIVE_AVATAR_MODE_LABELS[activeMode]}`;
+    }
+  },
+);
+
+let playbackAudioCtx: AudioContext | null = null;
+let activePlaybackAudio: HTMLAudioElement | null = null;
+let activePlaybackSource: MediaElementAudioSourceNode | null = null;
+let currentAnnouncerPreset: AnnouncerPresetId = "hinata";
 
 let ollamaConnected = false;
 let soundEnabled = true;
@@ -227,6 +248,7 @@ function applyMeetingEditableState(): void {
     "timeCheckBtn",
     "summarizeBtn",
     "openAddBoardItemBtn",
+    "liveAddBoardBtn",
     "addUtteranceBtn",
     "sampleUtteranceBtn",
     "askBtn",
@@ -260,6 +282,24 @@ function applyMeetingEditableState(): void {
   renderAgendaDrawer();
 }
 
+function stopActiveFacilitatorPlayback(): void {
+  if (activePlaybackSource) {
+    try {
+      activePlaybackSource.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+    activePlaybackSource = null;
+  }
+  if (activePlaybackAudio) {
+    activePlaybackAudio.onended = null;
+    activePlaybackAudio.onerror = null;
+    activePlaybackAudio.pause();
+    activePlaybackAudio.src = "";
+    activePlaybackAudio = null;
+  }
+}
+
 async function playFacilitatorVoice(
   text: string,
   audioUrl: string | null,
@@ -272,10 +312,15 @@ async function playFacilitatorVoice(
     return;
   }
 
+  stopActiveFacilitatorPlayback();
   setEchoGate(true);
   avatar.setState("speaking");
 
+  let settled = false;
   const releaseGateAfterTail = () => {
+    if (settled) return;
+    settled = true;
+    stopActiveFacilitatorPlayback();
     window.setTimeout(() => {
       setEchoGate(false);
       avatar.setState("idle");
@@ -286,11 +331,34 @@ async function playFacilitatorVoice(
   if (audioUrl) {
     try {
       const audioEl = new Audio(audioUrl);
+      activePlaybackAudio = audioEl;
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          if (!playbackAudioCtx) {
+            playbackAudioCtx = new AudioCtx();
+          }
+          if (playbackAudioCtx.state === "suspended") {
+            await playbackAudioCtx.resume();
+          }
+          const sourceNode = playbackAudioCtx.createMediaElementSource(audioEl);
+          sourceNode.connect(playbackAudioCtx.destination);
+          activePlaybackSource = sourceNode;
+          avatar.bindAudioSource?.(playbackAudioCtx, sourceNode);
+        } catch {
+          // Web Audio API 接続失敗時も音声再生と擬似リップシンクは継続する
+        }
+      }
+
       audioEl.onended = releaseGateAfterTail;
       audioEl.onerror = releaseGateAfterTail;
       await audioEl.play();
       return;
     } catch {
+      stopActiveFacilitatorPlayback();
       // VOICEVOX再生失敗時はブラウザ標準音声へフォールバック
     }
   }
@@ -449,11 +517,70 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
   }
 }
 
+function renderLiveStickyList(
+  listId: string,
+  items: BoardItem[],
+  emptyText: string,
+  maxItems = 3,
+): void {
+  const ul = document.getElementById(listId) as HTMLUListElement | null;
+  if (!ul) return;
+  ul.replaceChildren();
+
+  if (items.length === 0) {
+    const li = document.createElement("li");
+    li.className = "live-sticky-empty";
+    li.textContent = emptyText;
+    ul.appendChild(li);
+    return;
+  }
+
+  const visible = items.slice(-maxItems).reverse();
+  for (const item of visible) {
+    const li = document.createElement("li");
+    li.className = "live-sticky-item";
+    if (item.is_locked) {
+      const tag = document.createElement("span");
+      tag.className = "live-sticky-tag";
+      tag.textContent = "🔒";
+      li.appendChild(tag);
+    } else if (item.carried_over) {
+      const tag = document.createElement("span");
+      tag.className = "live-sticky-tag";
+      tag.textContent = "引継";
+      li.appendChild(tag);
+    }
+    const textSpan = document.createElement("span");
+    textSpan.textContent = item.content;
+    li.appendChild(textSpan);
+    ul.appendChild(li);
+  }
+
+  if (items.length > maxItems) {
+    const more = document.createElement("li");
+    more.className = "live-sticky-more";
+    more.textContent = `ほか ${items.length - maxItems} 件（全件ボードで確認）`;
+    ul.appendChild(more);
+  }
+}
+
 function renderBoard(board: BoardMap): void {
   renderBoardCard("listDecisions", board.decisions, "まだ決定事項はありません");
   renderBoardCard("listRequests", board.requests, "まだ要望はありません");
   renderBoardCard("listMaterials", board.waiting_materials, "まだ素材待ちはありません");
   renderBoardCard("listUndecided", board.undecided, "まだ未決定事項はありません");
+
+  renderLiveStickyList("liveDecisionsList", board.decisions, "話し合いで決まったことがここに並びます");
+  renderLiveStickyList("liveUndecidedList", board.undecided, "検討中のテーマや確認事項がここに並びます");
+
+  const liveDecCount = document.getElementById("liveDecisionsCount");
+  if (liveDecCount) liveDecCount.textContent = String(board.decisions.length);
+  const liveUndecCount = document.getElementById("liveUndecidedCount");
+  if (liveUndecCount) liveUndecCount.textContent = String(board.undecided.length);
+  const liveExtra = document.getElementById("liveExtraCounts");
+  if (liveExtra) {
+    liveExtra.textContent = `要望 ${board.requests.length} ・ 素材待ち ${board.waiting_materials.length}`;
+  }
 
   $<HTMLSpanElement>("boardCountsText").textContent =
     `決${board.decisions.length}・要${board.requests.length}・素${board.waiting_materials.length}・未${board.undecided.length}`;
@@ -626,10 +753,13 @@ async function refreshHealth(): Promise<void> {
     ollama: { connected: boolean; models: string[] };
     voicevox: { connected: boolean; version?: string };
     has_custom_videos: boolean;
+    has_vrm_model?: boolean;
+    vrm_model_url?: string | null;
   }>("/api/health");
 
   ollamaConnected = h.ollama.connected;
   avatar.setUseCustomVideos(h.has_custom_videos);
+  avatar.setVrmModelUrl?.(h.vrm_model_url ?? null);
 
   const ollamaClass = ollamaConnected ? "hud-chip badge-ok" : "hud-chip badge-warn";
   const ollamaText = ollamaConnected ? "🟢 LLM接続中" : "🟡 デモモード";
@@ -1556,6 +1686,7 @@ function tickAgendaTimer(): void {
 
 function stopActiveAudioAndSockets(): void {
   stopAgendaTicker();
+  stopActiveFacilitatorPlayback();
   pendingAutoNotify = null;
   autoNotifyInFlight = false;
   localSentAutoEvents.clear();
@@ -1576,6 +1707,7 @@ function stopActiveAudioAndSockets(): void {
 
 function showAuthView(): void {
   stopActiveAudioAndSockets();
+  avatar.setActive?.(false);
   $<HTMLElement>("lobbyView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
   $<HTMLElement>("authView").hidden = false;
@@ -1583,6 +1715,7 @@ function showAuthView(): void {
 
 async function enterLobbyView(preferredProjectId?: string): Promise<void> {
   stopActiveAudioAndSockets();
+  avatar.setActive?.(false);
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
   $<HTMLElement>("lobbyView").hidden = false;
@@ -1628,14 +1761,18 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
     await avatar.mount($<HTMLElement>("avatarMount"));
     avatarMounted = true;
   }
+  avatar.setActive?.(true);
   await refreshHealth();
   await selectMeeting(meetingId);
+
+  const announcerInfo =
+    ANNOUNCER_PRESETS.find((p) => p.id === currentAnnouncerPreset) ?? ANNOUNCER_PRESETS[0];
 
   $<HTMLParagraphElement>("userHeardText").hidden = true;
   $<HTMLParagraphElement>("subtitleText").textContent =
     currentMeeting?.status === "completed"
       ? "この会議は完了済みです。右のボード・ログから記録内容を確認できます。"
-      : "こんにちは。会議の発言を記録しながら、論点整理と最後のまとめを担当します。";
+      : `こんにちは、進行を担当する${announcerInfo.surname}です。会議の発言を記録しながら、論点整理と最後のまとめをサポートします。`;
 }
 
 async function toggleRecording(): Promise<void> {
@@ -2137,6 +2274,8 @@ function bindEvents(): void {
 
   $<HTMLButtonElement>("openBoardDrawerBtn").addEventListener("click", () => boardDrawer.showModal());
   $<HTMLButtonElement>("topBoardBtn").addEventListener("click", () => boardDrawer.showModal());
+  $<HTMLButtonElement>("liveOpenBoardBtn").addEventListener("click", () => boardDrawer.showModal());
+  $<HTMLButtonElement>("liveAddBoardBtn").addEventListener("click", () => openBoardItemModal());
   $<HTMLButtonElement>("openLogDrawerBtn").addEventListener("click", () => logDrawer.showModal());
   $<HTMLButtonElement>("inlineOpenLogBtn").addEventListener("click", () => logDrawer.showModal());
   $<HTMLButtonElement>("openSettingsDrawerBtn").addEventListener("click", () => settingsDrawer.showModal());
@@ -2176,6 +2315,66 @@ function bindEvents(): void {
   });
   $<HTMLButtonElement>("agendaNextBtn").addEventListener("click", () => {
     void runAgendaCommand("next", { skip_current: false, speak: true });
+  });
+
+  const applyAnnouncerPreset = (preset: AnnouncerPresetId, persist = true) => {
+    currentAnnouncerPreset = preset;
+    if (persist) {
+      window.localStorage.setItem(ANNOUNCER_PRESET_STORAGE_KEY, preset);
+    }
+    avatar.setAnnouncerPreset?.(preset);
+    const drawerSelect = document.getElementById("announcerPresetSelect") as HTMLSelectElement | null;
+    if (drawerSelect && drawerSelect.value !== preset) {
+      drawerSelect.value = preset;
+    }
+    document
+      .querySelectorAll<HTMLInputElement>('input[name="announcer_preset"]')
+      .forEach((radio) => {
+        radio.checked = radio.value === preset;
+      });
+  };
+
+  const savedAnnouncer = window.localStorage.getItem(
+    ANNOUNCER_PRESET_STORAGE_KEY,
+  ) as AnnouncerPresetId | null;
+  if (savedAnnouncer === "hinata" || savedAnnouncer === "asakura" || savedAnnouncer === "minase") {
+    applyAnnouncerPreset(savedAnnouncer, false);
+  } else {
+    applyAnnouncerPreset("hinata", false);
+  }
+
+  document
+    .querySelectorAll<HTMLInputElement>('input[name="announcer_preset"]')
+    .forEach((radio) => {
+      radio.addEventListener("change", () => {
+        if (radio.checked) {
+          applyAnnouncerPreset(radio.value as AnnouncerPresetId);
+        }
+      });
+    });
+
+  const announcerPresetSelect = $<HTMLSelectElement>("announcerPresetSelect");
+  announcerPresetSelect.addEventListener("change", () => {
+    applyAnnouncerPreset(announcerPresetSelect.value as AnnouncerPresetId);
+  });
+
+  const avatarModeSelect = $<HTMLSelectElement>("avatarModeSelect");
+  const savedAvatarMode = window.localStorage.getItem(AVATAR_MODE_STORAGE_KEY) as AvatarRenderMode | null;
+  if (
+    savedAvatarMode === "auto" ||
+    savedAvatarMode === "announcer-25d" ||
+    savedAvatarMode === "3d-builtin" ||
+    savedAvatarMode === "3d-vrm" ||
+    savedAvatarMode === "video" ||
+    savedAvatarMode === "svg"
+  ) {
+    avatarModeSelect.value = savedAvatarMode;
+    avatar.setPreferredMode?.(savedAvatarMode);
+  }
+  avatarModeSelect.addEventListener("change", () => {
+    const mode = avatarModeSelect.value as AvatarRenderMode;
+    window.localStorage.setItem(AVATAR_MODE_STORAGE_KEY, mode);
+    avatar.setPreferredMode?.(mode);
   });
 
   $<HTMLButtonElement>("soundToggleBtn").addEventListener("click", (e) => {
