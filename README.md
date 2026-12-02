@@ -95,5 +95,6 @@ OLLAMA_KEEP_ALIVE=-1
 
 ## ドキュメント
 
+* [linux-setup.md](docs/linux-setup.md)：Linux（Ubuntu / WSL2）Docker ＋ Ollama 導入手順
 * [project-plan.md](docs/project-plan.md)：MVP先行型 開発計画書（全8週間ロードマップ）
 * [requirements.md](docs/requirements.md)：技術要件定義書（アーキテクチャ・DB・API仕様）
