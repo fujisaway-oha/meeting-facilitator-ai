@@ -81,6 +81,14 @@ let currentSocket: WebSocket | null = null;
 let mediaRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
 let voiceTalkRecorder: MediaRecorder | null = null;
+let whisperMissingWarned = false;
+let missingOllamaModelsWarnedKey = "";
+
+interface ConfiguredModelsInfo {
+  roles: Record<string, { model: string; available: boolean | null }>;
+  missing_models: string[];
+}
+let lastConfiguredModels: ConfiguredModelsInfo | null = null;
 
 function createDefaultAgendaDraft(): AgendaItemInput[] {
   return [
@@ -717,10 +725,74 @@ function connectMeetingSocket(meetingId: string): void {
   currentSocket = ws;
 }
 
+const ROLE_MODEL_LABELS: ReadonlyArray<{ key: string; label: string }> = [
+  { key: "facilitator", label: "司会役" },
+  { key: "scribe", label: "書記役" },
+  { key: "summarizer", label: "まとめ役" },
+];
+
+function renderRoleModelsSummary(): void {
+  const container = document.getElementById("roleModelsSummary");
+  if (!container) return;
+
+  const overrideModel = ($<HTMLInputElement>("modelInput").value || "").trim();
+  container.replaceChildren();
+
+  if (overrideModel) {
+    const note = document.createElement("p");
+    note.className = "role-models-override-note";
+    note.textContent = `単一モデル上書き中: ${overrideModel}（空欄に戻すと models.yaml の役割別設定を使用）`;
+    container.appendChild(note);
+  }
+
+  if (!lastConfiguredModels) {
+    const loading = document.createElement("span");
+    loading.className = "field-hint";
+    loading.textContent = "役割別モデル設定を確認中...";
+    container.appendChild(loading);
+    return;
+  }
+
+  const list = document.createElement("ul");
+  list.className = "role-models-list";
+  for (const { key, label } of ROLE_MODEL_LABELS) {
+    const entry = lastConfiguredModels.roles[key];
+    if (!entry) continue;
+    const li = document.createElement("li");
+    li.className = "role-models-row";
+
+    const roleSpan = document.createElement("span");
+    roleSpan.className = "role-models-label";
+    roleSpan.textContent = label;
+
+    const modelSpan = document.createElement("code");
+    modelSpan.className = "role-models-name";
+    modelSpan.textContent = entry.model;
+
+    const statusSpan = document.createElement("span");
+    if (entry.available === true) {
+      statusSpan.className = "role-models-status is-ok";
+      statusSpan.textContent = "🟢 準備完了";
+    } else if (entry.available === false) {
+      statusSpan.className = "role-models-status is-missing";
+      statusSpan.textContent = "⚠️ 未取得";
+    } else {
+      statusSpan.className = "role-models-status is-unknown";
+      statusSpan.textContent = "⚪ 未接続";
+    }
+
+    li.append(roleSpan, modelSpan, statusSpan);
+    list.appendChild(li);
+  }
+  container.appendChild(list);
+}
+
 async function refreshHealth(): Promise<void> {
   const h = await apiJson<{
     ollama: { connected: boolean; models: string[] };
     voicevox: { connected: boolean; version?: string };
+    whisper?: { model: string; device: string; ready?: boolean };
+    configured_models?: ConfiguredModelsInfo;
     has_custom_videos: boolean;
     has_vrm_model?: boolean;
     vrm_model_url?: string | null;
@@ -729,6 +801,39 @@ async function refreshHealth(): Promise<void> {
   ollamaConnected = h.ollama.connected;
   avatar.setUseCustomVideos(h.has_custom_videos);
   avatar.setVrmModelUrl?.(h.vrm_model_url ?? null);
+
+  if (h.whisper) {
+    if (h.whisper.ready === false) {
+      if (!whisperMissingWarned) {
+        whisperMissingWarned = true;
+        showToast(
+          `Whisperモデル（${h.whisper.model}）が未ダウンロードです。オフライン環境では音声認識できないため、オンライン時に事前ダウンロードしてください。`,
+          "error",
+          9000,
+        );
+      }
+    } else if (h.whisper.ready === true) {
+      whisperMissingWarned = false;
+    }
+  }
+
+  if (h.configured_models) {
+    lastConfiguredModels = h.configured_models;
+    const missing = h.configured_models.missing_models || [];
+    if (ollamaConnected && missing.length > 0) {
+      const key = missing.join(",");
+      if (missingOllamaModelsWarnedKey !== key) {
+        missingOllamaModelsWarnedKey = key;
+        showToast(
+          `config/models.yaml で指定されたOllamaモデルが未取得です: ${missing.join(", ")}（オンライン環境で ollama pull を実行してください）`,
+          "error",
+          9000,
+        );
+      }
+    } else {
+      missingOllamaModelsWarnedKey = "";
+    }
+  }
 
   const ollamaClass = ollamaConnected ? "hud-chip badge-ok" : "hud-chip badge-warn";
   const ollamaText = ollamaConnected ? "🟢 LLM接続中" : "🟡 デモモード";
@@ -757,10 +862,7 @@ async function refreshHealth(): Promise<void> {
     opt.value = m;
     dl.appendChild(opt);
   }
-  const modelInput = $<HTMLInputElement>("modelInput");
-  if (h.ollama.models.length > 0 && !h.ollama.models.includes(modelInput.value)) {
-    modelInput.value = h.ollama.models[0];
-  }
+  renderRoleModelsSummary();
 }
 
 function getSelectedDurationMinutes(): number {
@@ -1792,6 +1894,14 @@ async function toggleRecording(): Promise<void> {
       avatar.setState("thinking");
 
       const blob = new Blob(recordedChunks, { type: mediaRecorder?.mimeType || "audio/webm" });
+      if (blob.size === 0) {
+        const retryMsg = "音声をうまく聞き取れませんでした。もう一度言ってください。";
+        hint.hidden = false;
+        hint.textContent = retryMsg;
+        showToast(retryMsg, "info", 6000);
+        avatar.setState("idle");
+        return;
+      }
       const fd = new FormData();
       fd.append("file", blob, "utterance.webm");
       fd.append("speaker", "参加者");
@@ -1802,6 +1912,7 @@ async function toggleRecording(): Promise<void> {
       try {
         const res = await apiJson<{
           skipped?: boolean;
+          retry_message?: string;
           transcribed_text: string;
           utterance?: Utterance;
           board?: BoardMap;
@@ -1814,11 +1925,17 @@ async function toggleRecording(): Promise<void> {
             renderBoard(currentBoard);
           }
         }
-        hint.textContent = res.transcribed_text
-          ? `記録完了: 「${res.transcribed_text}」`
-          : "無音のためスキップしました";
+        if (res.retry_message) {
+          hint.hidden = false;
+          hint.textContent = res.retry_message;
+          showToast(res.retry_message, "info", 6000);
+        } else {
+          hint.textContent = res.transcribed_text
+            ? `記録完了: 「${res.transcribed_text}」`
+            : "無音のためスキップしました";
+        }
       } catch (err) {
-        showToast((err as Error).message, "error");
+        showToast((err as Error).message, "error", 9000);
         hint.textContent = "文字起こしエラー";
       } finally {
         avatar.setState("idle");
@@ -1965,6 +2082,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
       try {
         const res = await apiJson<{
           skipped: boolean;
+          retry_message?: string;
           replied?: boolean;
           listen_only?: boolean;
           is_summary?: boolean;
@@ -1988,6 +2106,12 @@ async function startOrStopVoiceConversation(): Promise<void> {
         if (res.skipped || !res.transcribed_text) {
           localVoiceActionInFlight = false;
           avatar.setState("idle");
+          const retryMsg = res.retry_message;
+          if (retryMsg) {
+            hint.hidden = false;
+            hint.textContent = retryMsg;
+            showToast(retryMsg, "info", 6000);
+          }
           if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
             window.setTimeout(() => {
               if (
@@ -1998,11 +2122,13 @@ async function startOrStopVoiceConversation(): Promise<void> {
               ) {
                 void startOrStopVoiceConversation();
               }
-            }, 150);
+            }, retryMsg ? 600 : 150);
             return;
           }
-          hint.hidden = false;
-          hint.textContent = "無音のためスキップしました。もう一度話しかけてください。";
+          if (!retryMsg) {
+            hint.hidden = false;
+            hint.textContent = "無音のためスキップしました。もう一度話しかけてください。";
+          }
           return;
         }
 
@@ -2068,7 +2194,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
         avatar.setState("idle");
         hint.hidden = false;
         hint.textContent = "音声対話エラーが発生しました";
-        showToast((err as Error).message, "error");
+        showToast((err as Error).message, "error", 9000);
       }
     };
 
@@ -2353,6 +2479,10 @@ function bindEvents(): void {
         : "アジェンダ自動声かけを OFF にしました（タイマー表示のみ継続）。",
       "info",
     );
+  });
+
+  $<HTMLInputElement>("modelInput").addEventListener("input", () => {
+    renderRoleModelsSummary();
   });
 
   $<HTMLButtonElement>("agendaStartBtn").addEventListener("click", () => {

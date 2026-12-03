@@ -21,6 +21,53 @@ def check_ollama() -> dict[str, Any]:
         return {"connected": False, "models": [], "reason": str(exc), "base_url": config.OLLAMA_BASE_URL}
 
 
+ACTIVE_AGENT_ROLES: tuple[str, ...] = ("facilitator", "scribe", "summarizer")
+
+
+def _is_ollama_model_installed(target: str, installed_models: list[str]) -> bool:
+    name = target.strip()
+    if not name:
+        return False
+    installed_set = {m.strip() for m in installed_models if m.strip()}
+    if name in installed_set:
+        return True
+    if ":" not in name and f"{name}:latest" in installed_set:
+        return True
+    if name.endswith(":latest") and name[:-7] in installed_set:
+        return True
+    return False
+
+
+def check_configured_models(
+    ollama_models: list[str],
+    ollama_connected: bool = True,
+) -> dict[str, Any]:
+    """config/models.yaml の3役割モデル設定と Ollama 側の導入状況を照合して返す。"""
+    cfg = config.load_models_config()
+    agents_cfg = cfg.get("agents", {})
+    roles: dict[str, dict[str, Any]] = {}
+    missing_models: list[str] = []
+
+    for role in ACTIVE_AGENT_ROLES:
+        role_cfg = agents_cfg.get(role, {}) if isinstance(agents_cfg, dict) else {}
+        model_name = str(role_cfg.get("model", "llama3.1:latest")).strip() or "llama3.1:latest"
+        if ollama_connected:
+            available: bool | None = _is_ollama_model_installed(model_name, ollama_models)
+            if not available and model_name not in missing_models:
+                missing_models.append(model_name)
+        else:
+            available = None
+        roles[role] = {
+            "model": model_name,
+            "available": available,
+        }
+
+    return {
+        "roles": roles,
+        "missing_models": missing_models,
+    }
+
+
 def _resolve_agent_params(role: str, model_override: str | None = None) -> tuple[str, float, int, int]:
     cfg = config.load_models_config()
     ollama_cfg = cfg.get("ollama", {})
