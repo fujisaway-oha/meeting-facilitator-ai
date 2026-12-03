@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend import agents, audio, auth, config, db, personas
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="AI Meeting Facilitator MVP", version="0.1.0")
 
@@ -221,6 +224,11 @@ def _resolve_vrm_model() -> Path | None:
 def health() -> dict[str, Any]:
     ollama_status = agents.check_ollama()
     voicevox_status = audio.check_voicevox()
+    whisper_status = audio.check_whisper()
+    configured_models = agents.check_configured_models(
+        ollama_status.get("models", []),
+        ollama_connected=bool(ollama_status.get("connected")),
+    )
     has_videos = (config.VIDEOS_DIR / "idle.mp4").is_file() and (
         config.VIDEOS_DIR / "talk.mp4"
     ).is_file()
@@ -228,14 +236,12 @@ def health() -> dict[str, Any]:
     return {
         "ollama": ollama_status,
         "voicevox": voicevox_status,
-        "whisper": {
-            "model": config.WHISPER_MODEL,
-            "device": config.WHISPER_DEVICE,
-        },
+        "whisper": whisper_status,
         "has_custom_videos": has_videos,
         "has_vrm_model": vrm_file is not None,
         "vrm_model_url": f"/models/{vrm_file.name}" if vrm_file else None,
         "models_config": config.load_models_config().get("agents", {}),
+        "configured_models": configured_models,
     }
 
 
@@ -519,7 +525,12 @@ async def api_upload_audio(
     _ensure_meeting_active(meeting_id)
     raw = await file.read()
     if not raw:
-        raise HTTPException(status_code=400, detail="音声データが空です。")
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        return {
+            "transcribed_text": "",
+            "skipped": True,
+            "retry_message": audio.AUDIO_RETRY_MESSAGE,
+        }
 
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
     try:
@@ -529,7 +540,20 @@ async def api_upload_audio(
             file.filename or "speech.webm",
             facilitator_id,
         )
+    except audio.AudioDecodeError as exc:
+        logger.warning("Audio decode error in /audio (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        return {
+            "transcribed_text": "",
+            "skipped": True,
+            "retry_message": str(exc),
+        }
+    except audio.WhisperModelUnavailableError as exc:
+        logger.error("Whisper model unavailable in /audio (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
+        logger.exception("Whisper transcription error in /audio (meeting_id=%s)", meeting_id)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=500, detail=f"Whisper文字起こしエラー: {exc}")
 
@@ -563,7 +587,14 @@ async def api_voice_chat(
     _ensure_meeting_active(meeting_id)
     raw = await file.read()
     if not raw:
-        raise HTTPException(status_code=400, detail="音声データが空です。")
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        return {
+            "skipped": True,
+            "replied": False,
+            "listen_only": False,
+            "transcribed_text": "",
+            "retry_message": audio.AUDIO_RETRY_MESSAGE,
+        }
 
     persona = personas.get_persona(facilitator_id)
     resolved_mode = personas.normalize_response_mode(response_mode)
@@ -576,7 +607,22 @@ async def api_voice_chat(
             file.filename or "talk.webm",
             persona.id,
         )
+    except audio.AudioDecodeError as exc:
+        logger.warning("Audio decode error in /voice-chat (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        return {
+            "skipped": True,
+            "replied": False,
+            "listen_only": False,
+            "transcribed_text": "",
+            "retry_message": str(exc),
+        }
+    except audio.WhisperModelUnavailableError as exc:
+        logger.error("Whisper model unavailable in /voice-chat (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
+        logger.exception("Whisper transcription error in /voice-chat (meeting_id=%s)", meeting_id)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=500, detail=f"Whisper文字起こしエラー: {exc}")
 

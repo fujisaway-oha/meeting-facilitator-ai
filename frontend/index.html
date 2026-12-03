@@ -454,9 +454,17 @@
       </div>
 
       <div class="form-group">
-        <label for="modelInput">使用LLMモデル名</label>
-        <input id="modelInput" name="model" type="text" value="llama3.1:latest" list="modelList">
+        <label for="modelInput">LLMモデル上書き（空欄で役割別設定）</label>
+        <input
+          id="modelInput"
+          name="model"
+          type="text"
+          value=""
+          placeholder="空欄：config/models.yaml の役割別設定を使用"
+          list="modelList"
+        >
         <datalist id="modelList"></datalist>
+        <div id="roleModelsSummary" class="role-models-summary" aria-live="polite"></div>
       </div>
 
       <div class="form-group">
