@@ -119,7 +119,6 @@
                   <img class="avatar-picker-thumb" src="/avatars/hinata/idle.png" alt="日向" width="72" height="72" loading="lazy">
                   <span class="avatar-picker-name">日向 <small>（ひなた）</small></span>
                   <span class="avatar-picker-tag">アクティブ進行</span>
-                  <span class="avatar-picker-desc">ブレスト・意見出し向き</span>
                 </label>
               </div>
               <div class="avatar-picker-option">
@@ -128,7 +127,6 @@
                   <img class="avatar-picker-thumb" src="/avatars/asakura/idle.png" alt="朝倉" width="72" height="72" loading="lazy">
                   <span class="avatar-picker-name">朝倉 <small>（あさくら）</small></span>
                   <span class="avatar-picker-tag">モーニング・定番</span>
-                  <span class="avatar-picker-desc">爽やか・定例会議向き</span>
                 </label>
               </div>
               <div class="avatar-picker-option">
@@ -137,7 +135,6 @@
                   <img class="avatar-picker-thumb" src="/avatars/minase/idle.png" alt="水瀬" width="72" height="72" loading="lazy">
                   <span class="avatar-picker-name">水瀬 <small>（みなせ）</small></span>
                   <span class="avatar-picker-tag">スマート進行</span>
-                  <span class="avatar-picker-desc">商談・クライアント向け</span>
                 </label>
               </div>
             </div>
@@ -474,6 +471,15 @@
           <option value="asakura">朝倉（あさくら）— モーニング・定番</option>
           <option value="minase">水瀬（みなせ）— スマート進行</option>
         </select>
+      </div>
+
+      <div class="form-group">
+        <label for="voiceSpeakerSelect">アバターの声（VOICEVOX）</label>
+        <div class="voice-select-row">
+          <select id="voiceSpeakerSelect" name="voice_speaker_id"></select>
+          <button id="previewVoiceBtn" type="button" class="btn-secondary-dark">🔊 試聴</button>
+        </div>
+        <span id="voiceSpeakerHint" class="field-hint">アバターごとに異なる声を選択・保存できます</span>
       </div>
 
       <div class="form-group">

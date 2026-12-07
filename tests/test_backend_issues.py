@@ -699,5 +699,63 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
             tmpdir.cleanup()
 
 
+class TestPersonaVoicesAndSynthesis(unittest.TestCase):
+    def test_persona_voice_presets_and_resolution(self) -> None:
+        presets = personas.list_persona_voice_presets()
+        self.assertEqual(set(presets.keys()), {"hinata", "asakura", "minase"})
+        self.assertEqual(personas.resolve_speaker_id("hinata"), 8)
+        self.assertEqual(personas.resolve_speaker_id("asakura"), 20)
+        self.assertEqual(personas.resolve_speaker_id("minase"), 14)
+
+        # 各アバターで許可された選択肢はそのまま採用される
+        self.assertEqual(personas.resolve_speaker_id("hinata", 70), 70)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 46), 46)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 10), 10)
+        self.assertEqual(personas.resolve_speaker_id("minase", 23), 23)
+
+        # 別アバター用の話者IDや未定義IDは当該アバターの標準話者IDへフォールバック
+        self.assertEqual(personas.resolve_speaker_id("hinata", 20), 8)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 30), 20)
+        self.assertEqual(personas.resolve_speaker_id("minase", 9999), 14)
+
+    def test_synthesize_voicevox_uses_speaker_id_cache_and_fallback(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(tmpdir.name)
+        try:
+            with mock.patch.object(
+                audio,
+                "_request_voicevox_wav",
+                side_effect=[b"RIFF-HINATA", b"RIFF-ASAKURA"],
+            ) as mock_req:
+                f1 = audio.synthesize_voicevox("こんにちは", cache_key="greet", speaker_id=8)
+                f2 = audio.synthesize_voicevox("こんにちは", cache_key="greet", speaker_id=30)
+                # 同じ話者・キャッシュキーならキャッシュヒットして再リクエストしない
+                f1_cached = audio.synthesize_voicevox("こんにちは", cache_key="greet", speaker_id=8)
+
+            self.assertIsNotNone(f1)
+            self.assertIsNotNone(f2)
+            self.assertNotEqual(f1, f2)
+            self.assertEqual(f1, f1_cached)
+            self.assertEqual(mock_req.call_count, 2)
+            self.assertEqual(mock_req.call_args_list[0].args, ("こんにちは", 8))
+            self.assertEqual(mock_req.call_args_list[1].args, ("こんにちは", 30))
+
+            # 指定話者で失敗した場合は config.VOICEVOX_SPEAKER_ID へフォールバックすること
+            with mock.patch.object(
+                audio,
+                "_request_voicevox_wav",
+                side_effect=[None, b"RIFF-DEFAULT"],
+            ) as mock_fb:
+                f_fb = audio.synthesize_voicevox("フォールバック確認", speaker_id=999)
+            self.assertIsNotNone(f_fb)
+            self.assertEqual(mock_fb.call_count, 2)
+            self.assertEqual(mock_fb.call_args_list[0].args, ("フォールバック確認", 999))
+            self.assertEqual(mock_fb.call_args_list[1].args, ("フォールバック確認", config.VOICEVOX_SPEAKER_ID))
+        finally:
+            config.DATA_DIR = orig_data_dir
+            tmpdir.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()

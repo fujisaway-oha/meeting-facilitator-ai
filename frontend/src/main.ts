@@ -23,8 +23,118 @@ const RECENT_HUD_COUNT = 4;
 const AVATAR_MODE_STORAGE_KEY = "meeting_ai_avatar_mode";
 const ANNOUNCER_PRESET_STORAGE_KEY = "meeting_ai_announcer_preset";
 const RESPONSE_MODE_STORAGE_KEY = "meeting_ai_response_mode";
+const VOICE_SPEAKER_STORAGE_KEY = "meeting_ai_voice_speaker_map";
 
 type VoiceResponseMode = "name_only" | "name_or_request" | "always";
+
+interface VoiceOptionInfo {
+  speaker_id: number;
+  label: string;
+  description: string;
+}
+
+interface PersonaVoicePresetInfo {
+  default_speaker_id: number;
+  options: VoiceOptionInfo[];
+}
+
+const DEFAULT_PERSONA_VOICE_PRESETS: Record<AnnouncerPresetId, PersonaVoicePresetInfo> = {
+  hinata: {
+    default_speaker_id: 8,
+    options: [
+      { speaker_id: 8, label: "春日部つむぎ（ノーマル）", description: "明るく親しみやすい" },
+      { speaker_id: 70, label: "満別花丸（元気）", description: "ハキハキ・アクティブ" },
+      { speaker_id: 2, label: "四国めたん（ノーマル）", description: "はっきり明瞭" },
+    ],
+  },
+  asakura: {
+    default_speaker_id: 20,
+    options: [
+      { speaker_id: 20, label: "もち子さん（ノーマル）", description: "柔らかく親しみやすい" },
+      { speaker_id: 46, label: "小夜/SAYO（ノーマル）", description: "透明感があり自然" },
+      { speaker_id: 10, label: "雨晴はう（ノーマル）", description: "明るく爽やか" },
+    ],
+  },
+  minase: {
+    default_speaker_id: 14,
+    options: [
+      { speaker_id: 14, label: "冥鳴ひまり（ノーマル）", description: "落ち着いた知的トーン" },
+      { speaker_id: 29, label: "No.7（ノーマル）", description: "クールでスマート" },
+      { speaker_id: 23, label: "WhiteCUL（ノーマル）", description: "凛として明瞭" },
+    ],
+  },
+};
+
+let personaVoicePresets: Record<AnnouncerPresetId, PersonaVoicePresetInfo> = {
+  hinata: { ...DEFAULT_PERSONA_VOICE_PRESETS.hinata, options: [...DEFAULT_PERSONA_VOICE_PRESETS.hinata.options] },
+  asakura: { ...DEFAULT_PERSONA_VOICE_PRESETS.asakura, options: [...DEFAULT_PERSONA_VOICE_PRESETS.asakura.options] },
+  minase: { ...DEFAULT_PERSONA_VOICE_PRESETS.minase, options: [...DEFAULT_PERSONA_VOICE_PRESETS.minase.options] },
+};
+
+function loadVoiceSpeakerSelections(): Record<AnnouncerPresetId, number> {
+  const defaults: Record<AnnouncerPresetId, number> = {
+    hinata: personaVoicePresets.hinata.default_speaker_id,
+    asakura: personaVoicePresets.asakura.default_speaker_id,
+    minase: personaVoicePresets.minase.default_speaker_id,
+  };
+  try {
+    const raw = window.localStorage.getItem(VOICE_SPEAKER_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    for (const id of ["hinata", "asakura", "minase"] as const) {
+      const val = Number(parsed[id]);
+      if (personaVoicePresets[id].options.some((opt) => opt.speaker_id === val)) {
+        defaults[id] = val;
+      }
+    }
+  } catch {
+    // ignore invalid localStorage data
+  }
+  return defaults;
+}
+
+let personaVoiceSelections: Record<AnnouncerPresetId, number> = loadVoiceSpeakerSelections();
+
+function saveVoiceSpeakerSelections(): void {
+  try {
+    window.localStorage.setItem(VOICE_SPEAKER_STORAGE_KEY, JSON.stringify(personaVoiceSelections));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getCurrentVoiceSpeakerId(preset: AnnouncerPresetId = currentAnnouncerPreset): number {
+  const cfg = personaVoicePresets[preset];
+  const selected = personaVoiceSelections[preset];
+  if (cfg.options.some((opt) => opt.speaker_id === selected)) {
+    return selected;
+  }
+  return cfg.default_speaker_id;
+}
+
+function syncVoiceSpeakerSelect(): void {
+  const select = document.getElementById("voiceSpeakerSelect") as HTMLSelectElement | null;
+  if (!select) return;
+  const preset = currentAnnouncerPreset;
+  const cfg = personaVoicePresets[preset];
+  const currentId = getCurrentVoiceSpeakerId(preset);
+  personaVoiceSelections[preset] = currentId;
+
+  select.replaceChildren();
+  for (const opt of cfg.options) {
+    const optionEl = document.createElement("option");
+    optionEl.value = String(opt.speaker_id);
+    optionEl.textContent = `${opt.label} — ${opt.description}`;
+    select.appendChild(optionEl);
+  }
+  select.value = String(currentId);
+
+  const hintEl = document.getElementById("voiceSpeakerHint");
+  if (hintEl) {
+    const announcer = getCurrentAnnouncerInfo();
+    hintEl.textContent = `${announcer.surname}さん専用の声候補から選択・個別保存できます`;
+  }
+}
 
 function $<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -880,10 +990,21 @@ async function refreshHealth(): Promise<void> {
       recovery_hint?: string;
     };
     configured_models?: ConfiguredModelsInfo;
+    persona_voices?: Record<string, PersonaVoicePresetInfo>;
     has_custom_videos: boolean;
     has_vrm_model?: boolean;
     vrm_model_url?: string | null;
   }>("/api/health");
+
+  if (h.persona_voices) {
+    for (const id of ["hinata", "asakura", "minase"] as const) {
+      const entry = h.persona_voices[id];
+      if (entry && Array.isArray(entry.options) && entry.options.length > 0) {
+        personaVoicePresets[id] = entry;
+      }
+    }
+    syncVoiceSpeakerSelect();
+  }
 
   ollamaConnected = h.ollama.connected;
   avatar.setUseCustomVideos(h.has_custom_videos);
@@ -1686,6 +1807,7 @@ async function runAgendaCommand(
               model: $<HTMLInputElement>("modelInput").value.trim(),
               use_mock: shouldUseMock(),
               facilitator_id: currentAnnouncerPreset,
+              speaker_id: getCurrentVoiceSpeakerId(),
             }
           : {}),
       }),
@@ -1764,6 +1886,7 @@ async function dispatchAutoAgendaNotify(
         model: $<HTMLInputElement>("modelInput").value.trim(),
         use_mock: shouldUseMock(),
         facilitator_id: currentAnnouncerPreset,
+        speaker_id: getCurrentVoiceSpeakerId(),
       }),
     });
 
@@ -2037,7 +2160,10 @@ async function speakStartupGreeting(meetingId: string): Promise<void> {
     }>(`/api/meetings/${meetingId}/greet`, {
       method: "POST",
       signal: meetingSession.currentSignal,
-      body: JSON.stringify({ facilitator_id: currentAnnouncerPreset }),
+      body: JSON.stringify({
+        facilitator_id: currentAnnouncerPreset,
+        speaker_id: getCurrentVoiceSpeakerId(),
+      }),
     });
     if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
     if (res.skipped || !res.spoken_message) {
@@ -2387,6 +2513,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
       fd.append("use_mock", String(shouldUseMock()));
       fd.append("facilitator_id", currentAnnouncerPreset);
       fd.append("response_mode", currentResponseMode);
+      fd.append("speaker_id", String(getCurrentVoiceSpeakerId()));
 
       try {
         const res = await apiJson<{
@@ -2823,6 +2950,7 @@ function bindEvents(): void {
         radio.checked = radio.value === preset;
       });
     updateResponseModeHint();
+    syncVoiceSpeakerSelect();
   };
 
   const savedAnnouncer = window.localStorage.getItem(
@@ -2884,6 +3012,73 @@ function bindEvents(): void {
     applyAnnouncerPreset(announcerPresetSelect.value as AnnouncerPresetId);
   });
 
+  const voiceSpeakerSelect = $<HTMLSelectElement>("voiceSpeakerSelect");
+  voiceSpeakerSelect.addEventListener("change", () => {
+    const selectedId = Number(voiceSpeakerSelect.value);
+    if (!Number.isNaN(selectedId)) {
+      personaVoiceSelections[currentAnnouncerPreset] = selectedId;
+      saveVoiceSpeakerSelections();
+      const optLabel =
+        personaVoicePresets[currentAnnouncerPreset].options.find((o) => o.speaker_id === selectedId)
+          ?.label || `話者ID ${selectedId}`;
+      showToast(`${getCurrentAnnouncerInfo().surname}さんの声を「${optLabel}」に変更しました。`, "info");
+    }
+  });
+
+  const previewVoiceBtn = $<HTMLButtonElement>("previewVoiceBtn");
+  const playVoicePreviewAudio = async (text: string, audioUrl: string | null): Promise<void> => {
+    stopActiveFacilitatorPlayback();
+    if (audioUrl) {
+      const audioEl = new Audio(audioUrl);
+      activePlaybackAudio = audioEl;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          stopActiveFacilitatorPlayback();
+          resolve();
+        };
+        audioEl.onended = done;
+        audioEl.onerror = done;
+        audioEl.play().catch(done);
+      });
+      return;
+    }
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      await new Promise<void>((resolve) => {
+        const uttr = new SpeechSynthesisUtterance(text);
+        uttr.lang = "ja-JP";
+        uttr.onend = () => resolve();
+        uttr.onerror = () => resolve();
+        window.speechSynthesis.speak(uttr);
+      });
+    }
+  };
+
+  previewVoiceBtn.addEventListener("click", async () => {
+    const speakerId = getCurrentVoiceSpeakerId();
+    const preset = currentAnnouncerPreset;
+    previewVoiceBtn.disabled = true;
+    previewVoiceBtn.textContent = "🔊 再生中...";
+    try {
+      const res = await apiJson<{
+        spoken_message: string;
+        audio_url: string | null;
+      }>("/api/voice/preview", {
+        method: "POST",
+        body: JSON.stringify({
+          facilitator_id: preset,
+          speaker_id: speakerId,
+        }),
+      });
+      await playVoicePreviewAudio(res.spoken_message, res.audio_url);
+    } catch (err) {
+      showToast((err as Error).message, "error");
+    } finally {
+      previewVoiceBtn.disabled = false;
+      previewVoiceBtn.textContent = "🔊 試聴";
+    }
+  });
+
   const avatarModeSelect = $<HTMLSelectElement>("avatarModeSelect");
   const savedAvatarMode = window.localStorage.getItem(AVATAR_MODE_STORAGE_KEY) as AvatarRenderMode | null;
   if (
@@ -2940,6 +3135,7 @@ function bindEvents(): void {
           model: $<HTMLInputElement>("modelInput").value.trim(),
           use_mock: shouldUseMock(),
           facilitator_id: currentAnnouncerPreset,
+          speaker_id: getCurrentVoiceSpeakerId(),
         }),
       });
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
@@ -2985,6 +3181,7 @@ function bindEvents(): void {
           model: $<HTMLInputElement>("modelInput").value.trim(),
           use_mock: shouldUseMock(),
           facilitator_id: currentAnnouncerPreset,
+          speaker_id: getCurrentVoiceSpeakerId(),
         }),
       });
 

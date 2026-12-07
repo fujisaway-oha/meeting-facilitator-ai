@@ -2,9 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Literal
+from typing import Any, Literal
 
 ResponseMode = Literal["name_only", "name_or_request", "always"]
+
+
+@dataclass(frozen=True)
+class VoiceOption:
+    speaker_id: int
+    label: str
+    description: str
 
 
 @dataclass(frozen=True)
@@ -17,6 +24,8 @@ class FacilitatorPersona:
     style_instruction: str
     aliases: tuple[str, ...]
     greeting_template: str
+    default_speaker_id: int
+    voice_options: tuple[VoiceOption, ...]
 
     def build_greeting(self) -> str:
         return self.greeting_template
@@ -46,6 +55,12 @@ PERSONAS: dict[str, FacilitatorPersona] = {
             "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
             "ご用の際は「日向さん」と声をかけてくださいね。"
         ),
+        default_speaker_id=8,
+        voice_options=(
+            VoiceOption(8, "春日部つむぎ（ノーマル）", "明るく親しみやすい"),
+            VoiceOption(70, "満別花丸（元気）", "ハキハキ・アクティブ"),
+            VoiceOption(2, "四国めたん（ノーマル）", "はっきり明瞭"),
+        ),
     ),
     "asakura": FacilitatorPersona(
         id="asakura",
@@ -69,6 +84,12 @@ PERSONAS: dict[str, FacilitatorPersona] = {
             "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
             "ご用の際は「朝倉さん」と声をかけてくださいね。"
         ),
+        default_speaker_id=20,
+        voice_options=(
+            VoiceOption(20, "もち子さん（ノーマル）", "柔らかく親しみやすい"),
+            VoiceOption(46, "小夜/SAYO（ノーマル）", "透明感があり自然"),
+            VoiceOption(10, "雨晴はう（ノーマル）", "明るく爽やか"),
+        ),
     ),
     "minase": FacilitatorPersona(
         id="minase",
@@ -90,6 +111,12 @@ PERSONAS: dict[str, FacilitatorPersona] = {
             "こんにちは、進行を担当する水瀬です。"
             "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
             "ご用の際は「水瀬さん」と声をかけてくださいね。"
+        ),
+        default_speaker_id=14,
+        voice_options=(
+            VoiceOption(14, "冥鳴ひまり（ノーマル）", "落ち着いた知的トーン"),
+            VoiceOption(29, "No.7（ノーマル）", "クールでスマート"),
+            VoiceOption(23, "WhiteCUL（ノーマル）", "凛として明瞭"),
         ),
     ),
 }
@@ -159,6 +186,36 @@ def normalize_facilitator_id(facilitator_id: str | None) -> str:
 
 def get_persona(facilitator_id: str | None = None) -> FacilitatorPersona:
     return PERSONAS[normalize_facilitator_id(facilitator_id)]
+
+
+def resolve_speaker_id(
+    facilitator_id: str | None = None,
+    speaker_id: int | None = None,
+) -> int:
+    """アバターごとに許可された話者ID、またはそのアバターの標準話者IDを返す。"""
+    persona = get_persona(facilitator_id)
+    if speaker_id is not None:
+        allowed_ids = {opt.speaker_id for opt in persona.voice_options}
+        if speaker_id in allowed_ids:
+            return speaker_id
+    return persona.default_speaker_id
+
+
+def list_persona_voice_presets() -> dict[str, dict[str, Any]]:
+    return {
+        pid: {
+            "default_speaker_id": persona.default_speaker_id,
+            "options": [
+                {
+                    "speaker_id": opt.speaker_id,
+                    "label": opt.label,
+                    "description": opt.description,
+                }
+                for opt in persona.voice_options
+            ],
+        }
+        for pid, persona in PERSONAS.items()
+    }
 
 
 def normalize_response_mode(mode: str | None) -> ResponseMode:
