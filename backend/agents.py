@@ -244,6 +244,424 @@ def detect_agenda_voice_command(text: str) -> tuple[str | None, int | None]:
     return None, None
 
 
+_TRIVIAL_ACK_PHRASES: frozenset[str] = frozenset(
+    {
+        "はい",
+        "ええ",
+        "うん",
+        "なるほど",
+        "そうですね",
+        "そうしましょう",
+        "了解",
+        "了解です",
+        "了解しました",
+        "承知しました",
+        "承知です",
+        "わかりました",
+        "分かりました",
+        "ありがとう",
+        "ありがとうございます",
+        "ありがとうございました",
+        "お疲れ様です",
+        "お疲れさまです",
+        "お願いします",
+        "よろしくお願いします",
+        "失礼します",
+        "すみません",
+        "ごめんなさい",
+    }
+)
+
+_SEMANTIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "決定",
+        "事項",
+        "確認",
+        "予定",
+        "対応",
+        "依頼",
+        "要望",
+        "検討",
+        "相談",
+        "内容",
+        "今回",
+        "次回",
+        "会議",
+        "進行",
+        "変更",
+        "追加",
+        "削除",
+        "修正",
+        "完了",
+        "開始",
+        "終了",
+        "合意",
+        "採用",
+        "提出",
+        "支給",
+        "送付",
+        "共有",
+        "未定",
+        "未決",
+        "保留",
+        "現在",
+        "以上",
+        "全体",
+        "方向",
+        "方針",
+        "案件",
+        "本日",
+        "今日",
+        "明日",
+        "来週",
+        "先週",
+        "今週",
+        "後日",
+        "担当",
+        "担当者",
+        "部分",
+        "状況",
+        "結果",
+        "方法",
+        "問題",
+        "必要",
+        "不要",
+        "可能",
+        "承知",
+        "了解",
+    }
+)
+
+_EXPLICIT_BOARD_CHANGE_INTENT_MARKERS: tuple[str, ...] = (
+    "決定",
+    "決まり",
+    "決まった",
+    "確定",
+    "合意",
+    "採用",
+    "変更",
+    "修正",
+    "撤回",
+    "中止",
+    "取り下げ",
+    "不要",
+    "解決",
+    "完了",
+    "届いた",
+    "届きまし",
+    "支給済",
+    "受領",
+    "送付済",
+    "にします",
+    "にしました",
+    "にしましょう",
+    "としました",
+    "で進め",
+    "で行き",
+    "でいき",
+    "でok",
+    "でオッケー",
+    "お願いし",
+    "見送り",
+    "保留",
+    "未定",
+    "未決定",
+    "確認後",
+    "支給",
+    "送付",
+)
+
+_DEMONSTRATIVE_MARKERS: tuple[str, ...] = (
+    "それ",
+    "その件",
+    "その案",
+    "そちら",
+    "さっきの",
+    "先ほどの",
+    "今の件",
+    "この件",
+)
+
+
+def _is_trivial_chitchat_or_ack(text: str) -> bool:
+    t = re.sub(r"[\s　、。,.!！?？]+", "", text.strip())
+    if not t:
+        return True
+    return t in _TRIVIAL_ACK_PHRASES
+
+
+def _extract_semantic_tokens(text: str) -> set[str]:
+    """日本語テキストから意味のある名詞・キーワード片を抽出する。"""
+    raw_chunks = re.findall(r"[\u4e00-\u9fff]{2,}|[ァ-ヶー]{2,}|[A-Za-z0-9]{2,}", text)
+    tokens: set[str] = set()
+    for chunk in raw_chunks:
+        norm = chunk.lower()
+        if norm not in _SEMANTIC_STOPWORDS:
+            tokens.add(norm)
+        # 複合漢字語（例: 紹介動画, 字幕付き, 必須項目）の先頭2文字・末尾2文字も補助トークンとして抽出
+        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", chunk):
+            head = chunk[:2]
+            tail = chunk[-2:]
+            if head not in _SEMANTIC_STOPWORDS:
+                tokens.add(head)
+            if tail not in _SEMANTIC_STOPWORDS:
+                tokens.add(tail)
+    return tokens
+
+
+def _has_explicit_board_change_intent(text: str) -> bool:
+    low = text.strip().lower()
+    return any(m in low for m in _EXPLICIT_BOARD_CHANGE_INTENT_MARKERS)
+
+
+def _tokens_overlap(
+    text_a: str,
+    tokens_a: set[str],
+    text_b: str,
+    tokens_b: set[str],
+) -> bool:
+    if tokens_a & tokens_b:
+        return True
+    low_a = text_a.lower()
+    low_b = text_b.lower()
+    if any(tok in low_b for tok in tokens_a if len(tok) >= 2):
+        return True
+    if any(tok in low_a for tok in tokens_b if len(tok) >= 2):
+        return True
+    return False
+
+
+def _is_utterance_related_to_item(
+    latest_text: str,
+    item_content: str,
+    prev_utterances: list[dict[str, Any]],
+) -> bool:
+    """最新発話が既存の議事ボード項目に直接関連しているか判定する。"""
+    item_tokens = _extract_semantic_tokens(item_content)
+    latest_tokens = _extract_semantic_tokens(latest_text)
+    if _tokens_overlap(latest_text, latest_tokens, item_content, item_tokens):
+        return True
+
+    # 「それで決定しましょう」等の指示語発話は、直近2発言が当該項目に言及している場合のみ関連扱いとする
+    if any(d in latest_text for d in _DEMONSTRATIVE_MARKERS) and _has_explicit_board_change_intent(latest_text):
+        for prev in prev_utterances[-2:]:
+            prev_text = str(prev.get("text", "")).strip()
+            if not prev_text:
+                continue
+            prev_tokens = _extract_semantic_tokens(prev_text)
+            if _tokens_overlap(prev_text, prev_tokens, item_content, item_tokens):
+                return True
+    return False
+
+
+def _norm_board_text(text: str) -> str:
+    return re.sub(r"[\s　]+", "", text.strip())
+
+
+def _flatten_board_with_ids(
+    current_board: dict[str, list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    entries: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    seq = 1
+    for cat in db.CATEGORIES:
+        for raw_item in current_board.get(cat, []):
+            if isinstance(raw_item, dict):
+                content = str(raw_item.get("content", "")).strip()
+                is_locked = bool(raw_item.get("is_locked", False))
+            else:
+                content = str(raw_item).strip()
+                is_locked = False
+            if not content:
+                continue
+            bid = f"B{seq}"
+            seq += 1
+            entry = {
+                "bid": bid,
+                "category": cat,
+                "content": content,
+                "is_locked": is_locked,
+            }
+            entries.append(entry)
+            by_id[bid] = entry
+    return entries, by_id
+
+
+def _apply_scribe_delta(
+    current_board: dict[str, list[dict[str, Any]]],
+    parsed: dict[str, Any],
+    latest_text: str,
+    prev_utterances: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """LLMの差分JSONを検証付きで適用し、無関係な既存項目の分類変更や削除を遮断する。"""
+    entries, by_id = _flatten_board_with_ids(current_board)
+    has_change_intent = _has_explicit_board_change_intent(latest_text)
+
+    # remove の適用（非ロックかつ最新発言が当該項目に関連し変更意図がある場合のみ）
+    remove_ids: set[str] = set()
+    raw_removes = parsed.get("remove", [])
+    if isinstance(raw_removes, list):
+        for rem in raw_removes:
+            bid = str(rem.get("id", "") if isinstance(rem, dict) else rem).strip()
+            target = by_id.get(bid)
+            if target is None or target["is_locked"]:
+                continue
+            if has_change_intent and _is_utterance_related_to_item(
+                latest_text, target["content"], prev_utterances
+            ):
+                remove_ids.add(bid)
+
+    # move の適用（非ロックかつ最新発言が当該項目に関連し変更意図がある場合のみ）
+    mutated_ids: set[str] = set()
+    raw_moves = parsed.get("move", [])
+    if isinstance(raw_moves, list):
+        for mv in raw_moves:
+            if not isinstance(mv, dict):
+                continue
+            bid = str(mv.get("id", "")).strip()
+            to_cat = str(mv.get("to_category", mv.get("category", ""))).strip()
+            target = by_id.get(bid)
+            if target is None or target["is_locked"] or bid in remove_ids:
+                continue
+            if to_cat not in db.CATEGORIES:
+                continue
+            if has_change_intent and _is_utterance_related_to_item(
+                latest_text, target["content"], prev_utterances
+            ):
+                target["category"] = to_cat
+                new_content = str(mv.get("content", "")).strip()
+                if new_content:
+                    target["content"] = new_content
+                mutated_ids.add(bid)
+
+    # update の適用（非ロックかつ最新発言が当該項目に関連する場合のみ）
+    raw_updates = parsed.get("update", [])
+    if isinstance(raw_updates, list):
+        for upd in raw_updates:
+            if not isinstance(upd, dict):
+                continue
+            bid = str(upd.get("id", "")).strip()
+            new_content = str(upd.get("content", "")).strip()
+            target = by_id.get(bid)
+            if target is None or target["is_locked"] or bid in remove_ids or not new_content:
+                continue
+            if _is_utterance_related_to_item(latest_text, target["content"], prev_utterances):
+                target["content"] = new_content
+                mutated_ids.add(bid)
+
+    unmutated_norms_by_cat: dict[str, set[str]] = {c: set() for c in db.CATEGORIES}
+    for entry in entries:
+        if entry["bid"] in remove_ids or entry["bid"] in mutated_ids:
+            continue
+        unmutated_norms_by_cat[entry["category"]].add(_norm_board_text(entry["content"]))
+
+    out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
+    seen_norms_by_cat: dict[str, set[str]] = {c: set() for c in db.CATEGORIES}
+    existing_norms: set[str] = set()
+    kept_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        bid = entry["bid"]
+        if bid in remove_ids:
+            continue
+        cat = entry["category"]
+        norm = _norm_board_text(entry["content"])
+        if bid in mutated_ids and (
+            norm in seen_norms_by_cat[cat] or norm in unmutated_norms_by_cat[cat]
+        ):
+            continue
+        seen_norms_by_cat[cat].add(norm)
+        existing_norms.add(norm)
+        kept_entries.append(entry)
+        out[cat].append(entry["content"])
+
+    # add の適用（既存項目の重複・無関係な既存項目の言い換え複製を防止）
+    raw_adds = parsed.get("add", [])
+    if isinstance(raw_adds, list):
+        for add_item in raw_adds:
+            if not isinstance(add_item, dict):
+                continue
+            cat = str(add_item.get("category", "")).strip()
+            content = str(add_item.get("content", "")).strip()
+            if cat not in db.CATEGORIES or not content:
+                continue
+            norm = _norm_board_text(content)
+            if norm in existing_norms:
+                continue
+
+            add_tokens = _extract_semantic_tokens(content)
+            # 既存項目と言い換え重複しているのに最新発言がその既存項目と無関係なら複製とみなして抑止
+            is_unrelated_clone = False
+            for ex in kept_entries:
+                ex_tokens = _extract_semantic_tokens(ex["content"])
+                if _tokens_overlap(content, add_tokens, ex["content"], ex_tokens):
+                    if not _is_utterance_related_to_item(latest_text, ex["content"], prev_utterances):
+                        is_unrelated_clone = True
+                        break
+            if is_unrelated_clone:
+                continue
+
+            existing_norms.add(norm)
+            out[cat].append(content)
+
+    return out
+
+
+def _safe_merge_full_board_fallback(
+    current_board: dict[str, list[dict[str, Any]]],
+    parsed: dict[str, Any],
+    latest_text: str,
+    prev_utterances: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """LLMが旧来の全量4分類JSONを返した場合でも、無関係な既存項目の分類変更・削除を防ぐ安全マージ。"""
+    entries, _ = _flatten_board_with_ids(current_board)
+    has_change_intent = _has_explicit_board_change_intent(latest_text)
+
+    parsed_cats_by_norm: dict[str, set[str]] = {}
+    for cat in db.CATEGORIES:
+        val = parsed.get(cat, [])
+        if isinstance(val, list):
+            for x in val:
+                cleaned = str(x).strip()
+                if cleaned:
+                    parsed_cats_by_norm.setdefault(_norm_board_text(cleaned), set()).add(cat)
+
+    out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
+    existing_norms: set[str] = set()
+    for entry in entries:
+        norm = _norm_board_text(entry["content"])
+        target_cat = entry["category"]
+        proposed_cats = parsed_cats_by_norm.get(norm, set())
+        if target_cat not in proposed_cats and len(proposed_cats) == 1:
+            proposed_cat = next(iter(proposed_cats))
+            if (
+                not entry["is_locked"]
+                and proposed_cat in db.CATEGORIES
+                and proposed_cat != target_cat
+                and has_change_intent
+                and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
+            ):
+                target_cat = proposed_cat
+        existing_norms.add(norm)
+        out[target_cat].append(entry["content"])
+
+    for cat in db.CATEGORIES:
+        val = parsed.get(cat, [])
+        if not isinstance(val, list):
+            continue
+        for x in val:
+            cleaned = str(x).strip()
+            if not cleaned:
+                continue
+            norm = _norm_board_text(cleaned)
+            if norm in existing_norms:
+                continue
+            if _is_utterance_related_to_item(latest_text, cleaned, prev_utterances):
+                existing_norms.add(norm)
+                out[cat].append(cleaned)
+
+    return out
+
+
 def run_scribe(
     meeting_id: str,
     agenda: str,
@@ -252,24 +670,58 @@ def run_scribe(
     model_override: str | None = None,
     use_mock: bool = False,
     agenda_state: dict[str, Any] | None = None,
+    latest_utterance: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     plain = _plain_board(current_board)
     if use_mock:
         return _mock_scribe(utterances, plain)
 
+    target_utterance = latest_utterance or (utterances[-1] if utterances else None)
+    if target_utterance is None:
+        return plain
+
+    latest_text = str(target_utterance.get("text", "")).strip()
+    latest_speaker = str(target_utterance.get("speaker", "参加者")).strip() or "参加者"
+    if _is_non_board_utterance(latest_text, latest_speaker) or _is_trivial_chitchat_or_ack(latest_text):
+        return plain
+
+    if latest_utterance is not None:
+        target_id = latest_utterance.get("id")
+        prev_utterances = [u for u in utterances if u.get("id") != target_id]
+    else:
+        prev_utterances = utterances[:-1]
+
+    entries, _ = _flatten_board_with_ids(current_board)
+    if entries:
+        board_lines = "\n".join(
+            f"- [{e['bid']}] ({e['category']}){' [LOCKED]' if e['is_locked'] else ''} {e['content']}"
+            for e in entries
+        )
+    else:
+        board_lines = "（まだボード項目はありません）"
+
     system_prompt = (
-        "あなたは対面会議に同席している優秀な『書記エージェント』です。"
-        "会議アジェンダ・現在の議事ボード（前回からの引き継ぎ項目を含む）・発言ログを読み、"
-        "最新状態の4分類ボードをJSONのみで出力してください。\n"
-        "出力スキーマ:\n"
-        '{"decisions":["決定・合意事項"],"requests":["クライアント要望"],'
-        '"waiting_materials":["素材待ち・支給予定"],"undecided":["未決定事項・確認待ち"]}\n'
-        "※未決定だった項目が合意された場合は undecided から外し decisions へ移動してください。"
+        "あなたは対面会議に同席している優秀な『書記エージェント』です。\n"
+        "【重要ルール】\n"
+        "1. 評価対象は『今回評価する最新発言』の1件だけです。過去のボード項目を勝手に再分類・削除・書き換えしてはいけません。\n"
+        "2. 最新発言が雑談・挨拶・相槌・質問・進行上のやり取りで議事ボードに記録すべき内容を含まない場合は、"
+        '必ず空の差分 {"add":[],"move":[],"update":[],"remove":[]} を返してください。\n'
+        "3. 既存項目（B1, B2...）のカテゴリ移動（move）・文言更新（update）・削除（remove）は、"
+        "最新発言がその既存項目を直接指して明示的に決定・変更・撤回している場合のみ行ってください。"
+        "無関係な最新発言のときに既存項目を move / update / remove することは禁止です。\n"
+        "4. [LOCKED] の項目は変更・移動・削除しないでください。\n\n"
+        "出力スキーマ（JSONのみ）:\n"
+        '{"add":[{"category":"decisions|requests|waiting_materials|undecided","content":"新規追加内容"}],'
+        '"move":[{"id":"B1","to_category":"decisions|requests|waiting_materials|undecided","content":"変更後の文言(省略可)"}],'
+        '"update":[{"id":"B2","content":"更新後の文言"}],'
+        '"remove":[{"id":"B3"}]}'
     )
     user_prompt = (
         f"【アジェンダ】\n{_format_agenda_context(agenda, agenda_state)}\n\n"
-        f"【現在のボード】\n{json.dumps(plain, ensure_ascii=False)}\n\n"
-        f"【発言ログ】\n{_format_utterances(utterances)}"
+        f"【現在の議事ボード（ID付き・無関係な項目は原則そのまま維持）】\n{board_lines}\n\n"
+        f"【直前の参考文脈（再分類禁止・指示語解決の参考のみ）】\n{_format_utterances(prev_utterances[-5:])}\n\n"
+        f"【今回評価する最新発言（この1件のみを反映対象にする）】\n"
+        f"[{target_utterance.get('seq_no', '')}] {latest_speaker}: {latest_text}"
     )
     parsed, _ = _call_ollama_json_with_retry(
         meeting_id,
@@ -280,12 +732,14 @@ def run_scribe(
         ],
         model_override=model_override,
     )
-    normalized: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
-    for cat in db.CATEGORIES:
-        val = parsed.get(cat, plain.get(cat, []))
-        if isinstance(val, list):
-            normalized[cat] = [str(x).strip() for x in val if str(x).strip()]
-    return normalized
+    if not isinstance(parsed, dict):
+        return plain
+
+    if any(k in parsed for k in ("add", "move", "update", "remove")):
+        return _apply_scribe_delta(current_board, parsed, latest_text, prev_utterances)
+    if any(cat in parsed for cat in db.CATEGORIES):
+        return _safe_merge_full_board_fallback(current_board, parsed, latest_text, prev_utterances)
+    return plain
 
 
 def _build_facilitator_trigger(
@@ -437,22 +891,174 @@ def run_facilitator(
     }
 
 
+_CLOSE_NEGATION_OR_DEFER_MARKERS: tuple[str, ...] = (
+    "ないで",
+    "なくて",
+    "ません",
+    "しない",
+    "やめて",
+    "やめよう",
+    "じゃなく",
+    "ではなく",
+    "まだ",
+    "続け",
+    "継続",
+    "終わらない",
+    "終わらせない",
+    "終わりにしない",
+    "締めない",
+    "閉めない",
+    "まとめない",
+    "終了しない",
+    "終わる前",
+    "終わりにする前",
+    "締める前",
+    "閉める前",
+    "まとめる前",
+    "終了する前",
+    "終了の前",
+    "終わるかどうか",
+    "締めるかどうか",
+    "終了するかどうか",
+    "終わりにすべきか",
+    "あとでまとめ",
+    "後でまとめ",
+    "別途まとめ",
+)
+
+_NON_MEETING_CLOSE_OBJECT_MARKERS: tuple[str, ...] = (
+    "資料をまとめ",
+    "資料にまとめ",
+    "メモをまとめ",
+    "メールでまとめ",
+    "メールにまとめ",
+    "スライドにまとめ",
+    "表にまとめ",
+    "ドキュメントにまとめ",
+    "一覧にまとめ",
+    "議事録にまとめ",
+    "窓を閉め",
+    "ドアを閉め",
+    "扉を閉め",
+    "画面を閉め",
+    "タブを閉め",
+    "アプリを閉め",
+    "ブラウザを閉め",
+    "カーテンを閉め",
+    "シャッターを閉め",
+    "予算を締め",
+    "ネジを締め",
+    "帯を締め",
+)
+
+_PARTIAL_SUMMARY_MARKERS: tuple[str, ...] = (
+    "ここまで",
+    "これまで",
+    "一旦",
+    "いったん",
+    "途中",
+    "中間",
+    "今の議題",
+    "この議題",
+    "前の議題",
+    "先ほど",
+    "さっき",
+    "現在",
+    "いまの",
+    "今の話",
+    "この話",
+    "要望をまとめ",
+    "決定事項をまとめ",
+    "未決",
+    "論点をまとめ",
+    "意見をまとめ",
+    "ポイントだけ",
+    "部分",
+    "だけまとめ",
+    "だけ整理",
+    "要点だけ",
+    "箇条書きでまとめ",
+    "簡単にまとめ",
+    "軽くまとめ",
+)
+
+_PARTIAL_AGENDA_NUM_RE = re.compile(r"第[0-9０-９一二三四五六七八九十]+議題")
+_EXPLICIT_MEETING_CLOSE_RE = re.compile(
+    r"(?:(?:本日|今日)の)?(?:会議|打ち合わせ|打合せ|ミーティング|mtg|mt)(?:を|は|も)?(?:終わ|終了|締め|閉め|お開き)"
+    r"|(?:会議|打ち合わせ|打合せ|ミーティング)終了"
+    r"|議事録(?:を確定|を出して終わ|を作って終わ|を作成して終わ)"
+)
+_EXPLICIT_WHOLE_SUMMARY_CLOSE_RE = re.compile(
+    r"(?:本日|今日|会議|打ち合わせ|打合せ|ミーティング|全体|最後|最終)(?:の|を)?.{0,6}(?:まとめて|まとめをお願い|まとめを作成|まとめを出して|総括して|総括をお願い)"
+    r"|(?:まとめて|総括して).{0,6}(?:終わ|終了|締め|閉め)"
+)
+_EXPLICIT_END_COMMANDS: tuple[str, ...] = (
+    "終わりにしましょう",
+    "終わりにします",
+    "終わりにして",
+    "終わりにする",
+    "終わらせましょう",
+    "終わらせます",
+    "終わらせて",
+    "終わらして",
+    "終了しましょう",
+    "終了します",
+    "終了して",
+    "終了お願い",
+    "終了です",
+    "お開きに",
+    "締めましょう",
+    "締めます",
+    "締めてください",
+    "締めてお願い",
+    "締めをお願い",
+    "締めくくって",
+    "締めくくりをお願い",
+    "締めくくりましょう",
+)
+_MEETING_CONTEXT_WORDS: tuple[str, ...] = (
+    "会議",
+    "打ち合わせ",
+    "打合せ",
+    "ミーティング",
+    "本日",
+    "今日",
+    "そろそろ",
+    "これで",
+    "以上",
+)
+
+
 def is_close_meeting_request(text: str) -> bool:
-    """発話が『会議の締め・終了・まとめ依頼』かどうかを判定する（同音異義語の『閉めて』も考慮）。"""
-    t = text.strip()
-    close_keywords = (
-        "締めて",
-        "閉めて",
-        "締めくく",
-        "終わりにし",
-        "終わらし",
-        "会議を終わ",
-        "会議終了",
-        "まとめて",
-        "まとめをお願い",
-        "総括して",
-    )
-    return any(k in t for k in close_keywords)
+    """発話が『会議全体の明示的な締め・終了依頼』かどうかを判定する。"""
+    t = re.sub(r"[\s　]+", "", text.strip()).lower()
+    if not t:
+        return False
+
+    # 1. 否定・継続・事前確認・物理対象などの誤判定を最優先で除外
+    if any(k in t for k in _CLOSE_NEGATION_OR_DEFER_MARKERS):
+        return False
+    if any(k in t for k in _NON_MEETING_CLOSE_OBJECT_MARKERS):
+        return False
+
+    has_explicit_meeting_close = bool(_EXPLICIT_MEETING_CLOSE_RE.search(t))
+
+    # 2. 部分要約・途中整理（「ここまでまとめて」「今の議題をまとめて」等）は会議終了とみなさない
+    if not has_explicit_meeting_close and (
+        any(k in t for k in _PARTIAL_SUMMARY_MARKERS) or _PARTIAL_AGENDA_NUM_RE.search(t)
+    ):
+        return False
+
+    # 3. 明示的な会議終了・締め指示のみ True
+    if has_explicit_meeting_close:
+        return True
+    if any(k in t for k in _EXPLICIT_END_COMMANDS):
+        return True
+    if "閉めて" in t and any(ctx in t for ctx in _MEETING_CONTEXT_WORDS):
+        return True
+    if _EXPLICIT_WHOLE_SUMMARY_CLOSE_RE.search(t):
+        return True
+    return False
 
 
 def run_voice_turn(
@@ -484,7 +1090,7 @@ def run_voice_turn(
     system_prompt = (
         f"{identity_prompt}\n"
         "参加者からあなた（ファシリテーター）宛てに声で話しかけられました。相手の発言意図に応じて action を判定し、自然な話し言葉で返答してください。\n"
-        "- 会議を終了・締める・全体まとめを求められた場合: action を \"summarize\" にする\n"
+        "- 会議全体の明示的な終了・締めを求められた場合のみ（『会議を終了して』『本日の打ち合わせを締めて』等）: action を \"summarize\" にする。ここまでの部分要約・途中整理・否定表現（『まだ終わらないで』等）・名前への言及・通常会話では絶対に \"summarize\" にしないこと\n"
         "- アジェンダの開始（会議を始める）を求められた場合: action を \"start_agenda\" にする\n"
         "- 次の議題へ進むよう求められた場合: action を \"next_agenda\" にする\n"
         "- 現在の議題の時間延長を求められた場合: action を \"extend_agenda\" にし、extend_minutes に分数(整数、標準5)を入れる\n"
@@ -674,6 +1280,19 @@ def _is_non_board_utterance(text: str, speaker: str = "") -> bool:
     if any(k in t for k in question_markers) and not any(k in t for k in concrete_board_keywords):
         return True
 
+    partial_summary_request_markers = (
+        "まとめてください",
+        "まとめてお願い",
+        "まとめてほし",
+        "まとめてもら",
+        "要約して",
+        "総括して",
+        "ここまでのまとめ",
+        "まとめを教えて",
+    )
+    if any(k in t for k in partial_summary_request_markers) or t.endswith(("まとめて", "まとめてね", "まとめてよ")):
+        return True
+
     greeting_markers = ("こんにちは", "おはよう", "こんばんは", "聞こえますか", "聞こえてますか", "マイクテスト")
     if any(k in t for k in greeting_markers) and len(t) <= 25:
         return True
@@ -682,6 +1301,81 @@ def _is_non_board_utterance(text: str, speaker: str = "") -> bool:
         return True
 
     return False
+
+
+_WAITING_MATERIAL_EXPLICIT_MARKERS: tuple[str, ...] = (
+    "支給",
+    "送付",
+    "入稿",
+    "提出",
+    "共有予定",
+    "ご用意",
+    "用意して",
+    "待ち",
+    "届き次第",
+    "届く予定",
+    "来週送",
+    "明日送",
+    "後日送",
+    "データをもらう",
+    "素材をもらう",
+)
+_STRONG_UNDECIDED_MARKERS: tuple[str, ...] = (
+    "未定",
+    "未決定",
+    "決まっていない",
+    "決まってない",
+    "決まらない",
+    "保留",
+    "持ち帰り",
+    "要確認",
+    "確認後",
+    "確認中",
+    "どうするか",
+)
+_WEAK_UNDECIDED_MARKERS: tuple[str, ...] = ("検討", "相談")
+_EXPLICIT_DECISION_MARKERS: tuple[str, ...] = (
+    "決定",
+    "確定",
+    "合意",
+    "決まり",
+    "決まった",
+    "採用",
+    "進めます",
+    "OK",
+    "オッケー",
+    "にしました",
+    "にしましょう",
+    "としました",
+)
+_MATERIAL_NOUN_MARKERS: tuple[str, ...] = ("素材", "写真", "ロゴ", "データ", "画像", "動画素材")
+_MATERIAL_PENDING_CONTEXT_MARKERS: tuple[str, ...] = (
+    "予定",
+    "もらう",
+    "いただく",
+    "必要",
+    "まだ",
+    "準備",
+    "用意",
+    "共有",
+)
+
+
+def _classify_mock_board_category(text: str) -> str:
+    """デモモード（use_mock=True）の発話を議事ボード4分類へ判定する。"""
+    t = text.strip()
+    if any(k in t for k in _WAITING_MATERIAL_EXPLICIT_MARKERS):
+        return "waiting_materials"
+    if any(k in t for k in _STRONG_UNDECIDED_MARKERS):
+        return "undecided"
+    has_decision = any(k in t for k in _EXPLICIT_DECISION_MARKERS)
+    if any(k in t for k in _WEAK_UNDECIDED_MARKERS) and not has_decision:
+        return "undecided"
+    if has_decision:
+        return "decisions"
+    if any(n in t for n in _MATERIAL_NOUN_MARKERS) and any(c in t for c in _MATERIAL_PENDING_CONTEXT_MARKERS):
+        return "waiting_materials"
+    return "requests"
 
 
 def _mock_scribe(utterances: list[dict[str, Any]], base: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -693,14 +1387,8 @@ def _mock_scribe(utterances: list[dict[str, Any]], base: dict[str, list[str]]) -
         if _is_non_board_utterance(t, speaker) or t in seen:
             continue
         seen.add(t)
-        if any(k in t for k in ("支給", "送付", "素材", "写真", "ロゴ", "待ち")):
-            out["waiting_materials"].append(t)
-        elif any(k in t for k in ("未定", "確認後", "検討", "どうするか", "相談")):
-            out["undecided"].append(t)
-        elif any(k in t for k in ("決定", "決まり", "合意", "進めます", "OK")):
-            out["decisions"].append(t)
-        else:
-            out["requests"].append(t)
+        cat = _classify_mock_board_category(t)
+        out[cat].append(t)
     return out
 
 
@@ -861,7 +1549,23 @@ def _mock_voice_turn(
 
     is_greeting = any(k in t for k in ("こんにちは", "おはよう", "こんばんは", "よろしく", "聞こえ", "テスト"))
     is_facilitation = any(k in t for k in ("進めて", "進行", "振って", "ファシリ", "走りテータ", "アジェンダ"))
-    is_question = any(k in t for k in ("教えて", "何があ", "どうなっ", "整理して", "状況", "？", "?"))
+    is_question = any(
+        k in t
+        for k in (
+            "教えて",
+            "何があ",
+            "どうなっ",
+            "整理して",
+            "状況",
+            "？",
+            "?",
+            "まとめて",
+            "まとめを",
+            "ここまでのまとめ",
+            "要約して",
+            "総括して",
+        )
+    )
 
     if is_greeting:
         return {
@@ -924,16 +1628,31 @@ def _mock_voice_turn(
             "model": "mock",
         }
 
+    if _is_non_board_utterance(t):
+        res = _mock_facilitator(
+            base_board,
+            remaining,
+            t,
+            agenda_state=agenda_state,
+            facilitator_id=persona.id,
+        )
+        return {
+            "action": "facilitate",
+            "board": base_board,
+            "spoken_message": res["spoken_message"],
+            "next_focus": res["next_focus"],
+            "model": "mock",
+        }
+
     # 会議の具体的な発言だった場合はボードへ追加して復唱返答する
     updated = _mock_scribe(utterances, base_board)
-    if any(k in t for k in ("支給", "送付", "素材", "写真", "ロゴ", "待ち")):
-        cat_label = "素材待ち"
-    elif any(k in t for k in ("未定", "確認後", "検討", "どうするか", "相談")):
-        cat_label = "未決定事項"
-    elif any(k in t for k in ("決定", "決まり", "合意", "進めます", "OK")):
-        cat_label = "決定事項"
-    else:
-        cat_label = "クライアント要望"
+    cat_labels = {
+        "waiting_materials": "素材待ち",
+        "undecided": "未決定事項",
+        "decisions": "決定事項",
+        "requests": "クライアント要望",
+    }
+    cat_label = cat_labels[_classify_mock_board_category(t)]
 
     return {
         "action": "record_and_reply",

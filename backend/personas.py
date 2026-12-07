@@ -138,6 +138,16 @@ DIRECT_FACILITATOR_REQUEST_MARKERS: tuple[str, ...] = (
 )
 
 _WHITESPACE_RE = re.compile(r"[\s　]+")
+_NON_NAME_COMPOUNDS_RE = re.compile(r"(日向ぼっこ|日向水|日向臭[いく]?)")
+_OTHER_NAMED_ENTITY_RE = re.compile(
+    r"(サービス|商品|製品|案件|プロジェクト|サイト|アプリ|会社|機能|プラン|イベント|メニュー|ファイル|ボタン|ページ|ブランド|チーム|担当者|画面|ロゴ|カラー|色|名称|タイトル|ドメイン|ツール|システム)の?お?名前"
+)
+_DECLARATIVE_DECISION_RE = re.compile(
+    r"(決定|決まり|決まった|確定|合意|採用|にします|にしました|とする|とします)"
+)
+_QUESTION_OR_REQUEST_RE = re.compile(
+    r"(？|\?|教えて|何ですか|なんですか|何です|なんです|ですか|でしょうか|ますか|だれ|誰|ください|お願い)"
+)
 
 
 def normalize_facilitator_id(facilitator_id: str | None) -> str:
@@ -203,8 +213,9 @@ def is_addressed_to_facilitator(
         return False, "empty"
 
     persona = get_persona(facilitator_id)
+    alias_target = _NON_NAME_COMPOUNDS_RE.sub("", normalized)
     for alias in persona.aliases:
-        if alias.lower() in normalized:
+        if alias.lower() in alias_target:
             return True, "name_match"
 
     for generic in GENERIC_FACILITATOR_CALLS:
@@ -222,17 +233,54 @@ def is_addressed_to_facilitator(
 def is_identity_question(text: str) -> bool:
     """発話がファシリテーター自身の名前・自己紹介を尋ねているかを判定する。"""
     normalized = _normalize_for_match(text)
-    markers = (
-        "名前は",
-        "お名前",
-        "名前を教えて",
-        "名前教えて",
-        "誰ですか",
-        "だれですか",
+    if not normalized:
+        return False
+
+    explicit_identity_markers = (
         "自己紹介",
         "あなたは誰",
         "あなたはだれ",
-        "自分の名前",
-        "認識して",
+        "君は誰",
+        "きみはだれ",
+        "誰ですか",
+        "だれですか",
+        "何者",
+        "名前を認識して",
     )
-    return any(m in normalized for m in markers)
+    if any(m in normalized for m in explicit_identity_markers):
+        return True
+
+    if "自分の名前" in normalized and (
+        _QUESTION_OR_REQUEST_RE.search(normalized) or not _DECLARATIVE_DECISION_RE.search(normalized)
+    ):
+        return True
+
+    # サービス名・商品名など他対象の名前、または決定事項の平叙文は除外する
+    if _OTHER_NAMED_ENTITY_RE.search(normalized):
+        return False
+    if _DECLARATIVE_DECISION_RE.search(normalized) and not _QUESTION_OR_REQUEST_RE.search(normalized):
+        return False
+
+    name_question_markers = (
+        "名前を教えて",
+        "名前教えて",
+        "お名前を教えて",
+        "お名前教えて",
+        "名前は何",
+        "名前はなん",
+        "名前ですか",
+        "お名前は",
+        "あなたの名前",
+        "ファシリテーターの名前",
+        "進行役の名前",
+        "司会の名前",
+    )
+    if any(m in normalized for m in name_question_markers):
+        return True
+
+    if "名前は" in normalized and (
+        _QUESTION_OR_REQUEST_RE.search(normalized) or normalized.endswith(("名前は", "名前は？", "名前は?"))
+    ):
+        return True
+
+    return False

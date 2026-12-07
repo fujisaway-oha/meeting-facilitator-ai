@@ -321,6 +321,7 @@ async def _process_utterance_and_scribe(
         model,
         use_mock,
         detail["agenda_state"],
+        utterance,
     )
     updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
     await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
@@ -377,8 +378,7 @@ async def _execute_summarize_flow(
     facilitator_id: str | None = None,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
-    final_agenda_state = db.finalize_active_agenda_items(meeting_id)
-    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": final_agenda_state})
+    preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
 
     sum_res = await asyncio.to_thread(
         agents.run_summarizer,
@@ -389,10 +389,14 @@ async def _execute_summarize_flow(
         detail["board"],
         model,
         use_mock,
-        final_agenda_state,
+        preview_agenda_state,
         persona.id,
     )
-    db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
+    final_agenda_state = db.complete_meeting_summary(
+        meeting_id,
+        sum_res["markdown_report"],
+        completed_at=snapshot_dt,
+    )
     audio.cleanup_audio_cache()
     wav_name = await asyncio.to_thread(audio.synthesize_voicevox, sum_res["spoken_closing"])
     audio_url = f"/api/audio/{wav_name}" if wav_name else None
@@ -419,6 +423,7 @@ async def _execute_summarize_flow(
     if utterance is not None:
         payload["utterance"] = utterance
 
+    await ws_manager.broadcast(meeting_id, "agenda.updated", {"agenda_state": final_agenda_state})
     await ws_manager.broadcast(
         meeting_id,
         "meeting.completed",
@@ -529,6 +534,7 @@ async def api_upload_audio(
         return {
             "transcribed_text": "",
             "skipped": True,
+            "error_type": "audio_input_error",
             "retry_message": audio.AUDIO_RETRY_MESSAGE,
         }
 
@@ -546,16 +552,21 @@ async def api_upload_audio(
         return {
             "transcribed_text": "",
             "skipped": True,
+            "error_type": exc.error_type,
             "retry_message": str(exc),
         }
     except audio.WhisperModelUnavailableError as exc:
         logger.error("Whisper model unavailable in /audio (meeting_id=%s): %s", meeting_id, exc)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=503, detail=str(exc))
+    except audio.WhisperRuntimeError as exc:
+        logger.error("Whisper runtime error in /audio (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=500, detail=str(exc))
     except Exception as exc:
         logger.exception("Whisper transcription error in /audio (meeting_id=%s)", meeting_id)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
-        raise HTTPException(status_code=500, detail=f"Whisper文字起こしエラー: {exc}")
+        raise HTTPException(status_code=500, detail=f"Whisper実行環境エラー: {exc}")
 
     if not text.strip():
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
@@ -593,6 +604,7 @@ async def api_voice_chat(
             "replied": False,
             "listen_only": False,
             "transcribed_text": "",
+            "error_type": "audio_input_error",
             "retry_message": audio.AUDIO_RETRY_MESSAGE,
         }
 
@@ -615,16 +627,21 @@ async def api_voice_chat(
             "replied": False,
             "listen_only": False,
             "transcribed_text": "",
+            "error_type": exc.error_type,
             "retry_message": str(exc),
         }
     except audio.WhisperModelUnavailableError as exc:
         logger.error("Whisper model unavailable in /voice-chat (meeting_id=%s): %s", meeting_id, exc)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=503, detail=str(exc))
+    except audio.WhisperRuntimeError as exc:
+        logger.error("Whisper runtime error in /voice-chat (meeting_id=%s): %s", meeting_id, exc)
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=500, detail=str(exc))
     except Exception as exc:
         logger.exception("Whisper transcription error in /voice-chat (meeting_id=%s)", meeting_id)
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
-        raise HTTPException(status_code=500, detail=f"Whisper文字起こしエラー: {exc}")
+        raise HTTPException(status_code=500, detail=f"Whisper実行環境エラー: {exc}")
 
     if not user_text.strip():
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
@@ -711,17 +728,24 @@ async def api_voice_chat(
             persona.id,
         )
 
-        # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合もまとめ役へ引き継ぐ
+        # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合も、明示的終了指示のときのみ確定処理を実行する
         if turn.get("action") == "summarize":
-            return await _execute_summarize_flow(
-                meeting_id,
-                detail,
-                model or None,
-                use_mock,
-                user_text=user_text,
-                utterance=utterance,
-                facilitator_id=persona.id,
-            )
+            if agents.is_close_meeting_request(user_text):
+                return await _execute_summarize_flow(
+                    meeting_id,
+                    detail,
+                    model or None,
+                    use_mock,
+                    user_text=user_text,
+                    utterance=utterance,
+                    facilitator_id=persona.id,
+                )
+            turn["action"] = "facilitate"
+            if not str(turn.get("spoken_message", "")).strip():
+                turn["spoken_message"] = (
+                    "ここまでの内容を整理して継続します。"
+                    "会議を終了して議事録を確定する場合は「会議を終了してください」とお伝えください。"
+                )
 
         if turn.get("action") in ("start_agenda", "next_agenda", "extend_agenda") and detail["agenda_state"]["total_count"] > 0:
             return await _execute_agenda_voice_command(
@@ -737,8 +761,11 @@ async def api_voice_chat(
                 facilitator_id=persona.id,
             )
 
-        updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
-        await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
+        if turn.get("action") == "record_and_reply":
+            updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
+            await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
+        else:
+            updated_board = detail["board"]
 
         wav_name = await asyncio.to_thread(audio.synthesize_voicevox, turn["spoken_message"])
         audio_url = f"/api/audio/{wav_name}" if wav_name else None

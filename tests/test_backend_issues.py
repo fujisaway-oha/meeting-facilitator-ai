@@ -1,0 +1,703 @@
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from backend import agents, audio, config, db, personas
+
+
+def _board_dict(
+    decisions: list[str] | None = None,
+    requests: list[str] | None = None,
+    waiting_materials: list[str] | None = None,
+    undecided: list[str] | None = None,
+    locked_contents: set[str] | None = None,
+) -> dict[str, list[dict]]:
+    locked = locked_contents or set()
+
+    def _pack(cat: str, items: list[str] | None) -> list[dict]:
+        return [
+            {
+                "id": f"{cat}-{i}",
+                "category": cat,
+                "content": text,
+                "is_locked": text in locked,
+                "carried_over": False,
+            }
+            for i, text in enumerate(items or [])
+        ]
+
+    return {
+        "decisions": _pack("decisions", decisions),
+        "requests": _pack("requests", requests),
+        "waiting_materials": _pack("waiting_materials", waiting_materials),
+        "undecided": _pack("undecided", undecided),
+    }
+
+
+class TestIssue13DemoModeClassification(unittest.TestCase):
+    def test_identity_question_excludes_service_name_decision(self) -> None:
+        self.assertFalse(personas.is_identity_question("架空サービスの名前はミドリに決定しました"))
+        self.assertFalse(personas.is_identity_question("サービスのお名前はミドリに決まりました"))
+        self.assertFalse(personas.is_identity_question("ロゴは青で決定しました"))
+
+        self.assertTrue(personas.is_identity_question("日向さん、自己紹介してください"))
+        self.assertTrue(personas.is_identity_question("あなたの名前を教えてください"))
+        self.assertTrue(personas.is_identity_question("お名前は？"))
+        self.assertTrue(personas.is_identity_question("自分の名前を認識していますか？"))
+
+    def test_mock_scribe_and_markdown_keep_explicit_decisions(self) -> None:
+        utterances = [
+            {"seq_no": 1, "speaker": "参加者", "text": "ロゴは青で決定しました"},
+            {"seq_no": 2, "speaker": "参加者", "text": "架空サービスの名前はミドリに決定しました"},
+            {"seq_no": 3, "speaker": "参加者", "text": "ロゴ素材の支給は来週金曜予定です"},
+            {"seq_no": 4, "speaker": "参加者", "text": "日向さん、自己紹介してください"},
+            {"seq_no": 5, "speaker": "参加者", "text": "あなたの名前を教えてください"},
+        ]
+        board = agents.run_scribe(
+            meeting_id="m-demo",
+            agenda="テスト会議",
+            utterances=utterances,
+            current_board=_board_dict(),
+            use_mock=True,
+        )
+        self.assertEqual(
+            board["decisions"],
+            ["ロゴは青で決定しました", "架空サービスの名前はミドリに決定しました"],
+        )
+        self.assertEqual(board["waiting_materials"], ["ロゴ素材の支給は来週金曜予定です"])
+        self.assertEqual(board["requests"], [])
+        self.assertEqual(board["undecided"], [])
+
+        md = agents.build_markdown(
+            title="架空会議",
+            agenda="1. テスト",
+            board=board,
+            next_actions=[],
+            utterances=utterances,
+        )
+        self.assertIn("- ロゴは青で決定しました", md)
+        self.assertIn("- 架空サービスの名前はミドリに決定しました", md)
+
+    def test_mock_voice_turn_records_decisions_correctly(self) -> None:
+        res = agents.run_voice_turn(
+            meeting_id="m-demo",
+            user_text="ロゴは青で決定しました",
+            agenda="",
+            utterances=[{"seq_no": 1, "speaker": "音声対話", "text": "ロゴは青で決定しました"}],
+            current_board=_board_dict(),
+            use_mock=True,
+        )
+        self.assertEqual(res["action"], "record_and_reply")
+        self.assertIn("ロゴは青で決定しました", res["board"]["decisions"])
+        self.assertIn("決定事項", res["spoken_message"])
+
+
+class TestIssue10CloseMeetingDetection(unittest.TestCase):
+    def test_non_close_utterances_return_false(self) -> None:
+        false_cases = [
+            "日向さんの資料をまとめておきます",
+            "日向さん、ここまでの話をまとめて",
+            "ここまでのまとめを教えてください",
+            "今の議題をまとめて",
+            "第1議題をまとめてください",
+            "一旦まとめてください",
+            "要望をまとめておいて",
+            "まだ終わりにしないで",
+            "まだ会議を終わらせないで",
+            "まだ締めないで",
+            "終わる前に確認したいことがあります",
+            "画面を閉めてください",
+            "窓を閉めてください",
+            "日向さん、こんにちは",
+            "日向ぼっこしたい",
+        ]
+        for text in false_cases:
+            with self.subTest(text=text):
+                self.assertFalse(agents.is_close_meeting_request(text))
+
+    def test_explicit_close_utterances_return_true(self) -> None:
+        true_cases = [
+            "日向さん、会議を終了してください",
+            "本日の打ち合わせを締めてください",
+            "会議を終わりにしましょう",
+            "そろそろ会議を閉めてください",
+            "本日の会議をまとめて終了してください",
+            "今日はこれでお開きにしましょう",
+            "本日の打ち合わせを総括してください",
+        ]
+        for text in true_cases:
+            with self.subTest(text=text):
+                self.assertTrue(agents.is_close_meeting_request(text))
+
+    def test_name_addressing_ignores_generic_compounds(self) -> None:
+        addressed, _ = personas.is_addressed_to_facilitator("今日は日向ぼっこしたいですね", "hinata", "name_only")
+        self.assertFalse(addressed)
+        addressed_ok, reason = personas.is_addressed_to_facilitator("日向さん、論点整理して", "hinata", "name_only")
+        self.assertTrue(addressed_ok)
+        self.assertEqual(reason, "name_match")
+
+    def test_mock_voice_turn_does_not_close_on_partial_summary_or_negation(self) -> None:
+        for text in ("日向さん、ここまでの話をまとめて", "まだ終わりにしないで"):
+            res = agents.run_voice_turn(
+                meeting_id="m-1",
+                user_text=text,
+                agenda="",
+                utterances=[{"seq_no": 1, "speaker": "音声対話", "text": text}],
+                current_board=_board_dict(undecided=["配色案"]),
+                use_mock=True,
+            )
+            self.assertNotEqual(res["action"], "summarize")
+
+        res_close = agents.run_voice_turn(
+            meeting_id="m-1",
+            user_text="日向さん、会議を終了してください",
+            agenda="",
+            utterances=[{"seq_no": 1, "speaker": "音声対話", "text": "日向さん、会議を終了してください"}],
+            current_board=_board_dict(),
+            use_mock=True,
+        )
+        self.assertEqual(res_close["action"], "summarize")
+
+
+class TestIssue11AtomicSummarizeAndAgenda(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self.tmpdir.name)
+        db.init_db()
+
+        projects = db.list_projects()
+        self.project_id = projects[0]["id"]
+        created = db.create_meeting(
+            project_id=self.project_id,
+            title="原子性テスト会議",
+            agenda="",
+            duration_minutes=20,
+            carry_over=False,
+            agenda_items=[
+                {"title": "議題A", "allocated_minutes": 10, "goal": "合意"},
+                {"title": "議題B", "allocated_minutes": 10, "goal": "決定"},
+            ],
+        )
+        self.meeting_id = created["meeting"]["id"]
+        db.start_agenda(self.meeting_id, None)
+
+    def tearDown(self) -> None:
+        config.DATA_DIR = self.orig_data_dir
+        self.tmpdir.cleanup()
+
+    def test_preview_does_not_mutate_db_and_failure_keeps_retryable_state(self) -> None:
+        preview_state, snapshot_dt = db.preview_finalized_agenda_state(self.meeting_id)
+        self.assertEqual(preview_state["items"][0]["status"], "done")
+        self.assertIsNone(preview_state["current_item"])
+
+        # preview 呼び出し後も DB 上は in_progress かつ active のままであること
+        detail_before = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(detail_before["meeting"]["status"], "active")
+        self.assertEqual(detail_before["meeting"]["summary_markdown"], "")
+        self.assertEqual(detail_before["agenda_state"]["items"][0]["status"], "in_progress")
+        self.assertIsNone(detail_before["agenda_state"]["items"][0]["ended_at"])
+
+        # run_summarizer が失敗した場合を模擬
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            side_effect=RuntimeError("Ollama接続失敗"),
+        ):
+            with self.assertRaises(RuntimeError):
+                agents.run_summarizer(
+                    meeting_id=self.meeting_id,
+                    title=detail_before["meeting"]["title"],
+                    agenda=detail_before["meeting"]["agenda"],
+                    utterances=detail_before["utterances"],
+                    current_board=detail_before["board"],
+                    use_mock=False,
+                    agenda_state=preview_state,
+                )
+
+        # 失敗後も状態は確定前を維持しており再試行可能
+        detail_after_fail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(detail_after_fail["meeting"]["status"], "active")
+        self.assertEqual(detail_after_fail["meeting"]["summary_markdown"], "")
+        self.assertEqual(detail_after_fail["agenda_state"]["items"][0]["status"], "in_progress")
+
+        # 再試行成功時は議題終了と議事録・完了状態が同時に確定する
+        sum_res = agents.run_summarizer(
+            meeting_id=self.meeting_id,
+            title=detail_after_fail["meeting"]["title"],
+            agenda=detail_after_fail["meeting"]["agenda"],
+            utterances=detail_after_fail["utterances"],
+            current_board=detail_after_fail["board"],
+            use_mock=True,
+            agenda_state=preview_state,
+        )
+        final_state = db.complete_meeting_summary(
+            self.meeting_id,
+            sum_res["markdown_report"],
+            completed_at=snapshot_dt,
+        )
+        self.assertEqual(final_state["items"][0]["status"], "done")
+        detail_done = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(detail_done["meeting"]["status"], "completed")
+        self.assertEqual(detail_done["meeting"]["summary_markdown"], sum_res["markdown_report"])
+        self.assertEqual(detail_done["agenda_state"]["items"][0]["status"], "done")
+
+
+class TestIssue12WhisperErrorDistinction(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.orig_data_dir = config.DATA_DIR
+        self.orig_device = config.WHISPER_DEVICE
+        self.orig_compute = config.WHISPER_COMPUTE_TYPE
+        self.orig_model = config.WHISPER_MODEL
+        self.orig_instance = audio._whisper_instance
+        config.DATA_DIR = Path(self.tmpdir.name)
+        audio._whisper_instance = None
+
+    def tearDown(self) -> None:
+        config.DATA_DIR = self.orig_data_dir
+        config.WHISPER_DEVICE = self.orig_device
+        config.WHISPER_COMPUTE_TYPE = self.orig_compute
+        config.WHISPER_MODEL = self.orig_model
+        audio._whisper_instance = self.orig_instance
+        self.tmpdir.cleanup()
+
+    def _fake_faster_whisper_modules(
+        self,
+        *,
+        download_side_effect=None,
+        model_init_side_effect=None,
+    ):
+        utils_mod = types.ModuleType("faster_whisper.utils")
+        if download_side_effect is not None:
+            utils_mod.download_model = mock.Mock(side_effect=download_side_effect)
+        else:
+            utils_mod.download_model = mock.Mock(return_value=str(self.tmpdir.name))
+
+        fw_mod = types.ModuleType("faster_whisper")
+        if model_init_side_effect is not None:
+            fw_mod.WhisperModel = mock.Mock(side_effect=model_init_side_effect)
+        else:
+            fw_mod.WhisperModel = mock.Mock()
+        fw_mod.utils = utils_mod
+        return {"faster_whisper": fw_mod, "faster_whisper.utils": utils_mod}
+
+    def test_empty_or_corrupt_audio_raises_decode_error(self) -> None:
+        with self.assertRaises(audio.AudioDecodeError) as ctx:
+            audio.transcribe_audio_bytes(b"")
+        self.assertEqual(ctx.exception.error_type, "audio_input_error")
+
+        fake_proc = mock.Mock(returncode=1, stderr=b"Invalid data found")
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            with self.assertRaises(audio.AudioDecodeError):
+                audio.transcribe_audio_bytes(b"bad-bytes")
+
+    def test_missing_ffmpeg_raises_runtime_error(self) -> None:
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("ffmpeg not found")):
+            with self.assertRaises(audio.WhisperRuntimeError) as ctx:
+                audio.transcribe_audio_bytes(b"some-audio")
+        self.assertEqual(ctx.exception.error_type, "runtime_error")
+        self.assertIn("ffmpeg", str(ctx.exception))
+
+    def test_missing_model_cache_and_offline_download_fail_raises_model_unavailable(self) -> None:
+        fake_mods = self._fake_faster_whisper_modules(
+            download_side_effect=RuntimeError("offline: cannot download")
+        )
+        ok_proc = mock.Mock(returncode=0, stderr=b"")
+
+        def _fake_run(cmd, capture_output=True):
+            Path(cmd[-1]).write_bytes(b"RIFF" + b"\x00" * 100)
+            return ok_proc
+
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+            mock.patch("subprocess.run", side_effect=_fake_run),
+        ):
+            with self.assertRaises(audio.WhisperModelUnavailableError) as ctx:
+                audio.transcribe_audio_bytes(b"valid-bytes")
+        self.assertEqual(ctx.exception.error_type, "model_unavailable")
+        self.assertIn("--download", str(ctx.exception))
+
+    def test_cached_model_with_runtime_init_failure_raises_runtime_error(self) -> None:
+        fake_mods = self._fake_faster_whisper_modules(
+            download_side_effect=None,
+            model_init_side_effect=ValueError("Requested float16 compute type, but device does not support"),
+        )
+        ok_proc = mock.Mock(returncode=0, stderr=b"")
+
+        def _fake_run(cmd, capture_output=True):
+            Path(cmd[-1]).write_bytes(b"RIFF" + b"\x00" * 100)
+            return ok_proc
+
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+            mock.patch("subprocess.run", side_effect=_fake_run),
+        ):
+            with self.assertRaises(audio.WhisperRuntimeError) as ctx:
+                audio.transcribe_audio_bytes(b"valid-bytes")
+        self.assertEqual(ctx.exception.error_type, "runtime_error")
+        self.assertIn("WHISPER_DEVICE", str(ctx.exception))
+
+    def test_check_whisper_distinguishes_runtime_and_model_unavailable(self) -> None:
+        with mock.patch("shutil.which", return_value=None):
+            res_no_ffmpeg = audio.check_whisper()
+        self.assertFalse(res_no_ffmpeg["ready"])
+        self.assertEqual(res_no_ffmpeg["status"], "runtime_error")
+        self.assertIn("ffmpeg", res_no_ffmpeg["message"])
+
+        config.WHISPER_DEVICE = "cpu"
+        config.WHISPER_COMPUTE_TYPE = "float16"
+        fake_mods = self._fake_faster_whisper_modules()
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+        ):
+            res_bad_cfg = audio.check_whisper()
+        self.assertFalse(res_bad_cfg["ready"])
+        self.assertEqual(res_bad_cfg["status"], "runtime_error")
+        self.assertIn("float16", res_bad_cfg["message"])
+
+        config.WHISPER_COMPUTE_TYPE = "int8"
+        fake_mods_missing = self._fake_faster_whisper_modules(
+            download_side_effect=FileNotFoundError("not cached")
+        )
+        with (
+            mock.patch.dict(sys.modules, fake_mods_missing),
+            mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+        ):
+            res_missing = audio.check_whisper()
+        self.assertFalse(res_missing["ready"])
+        self.assertEqual(res_missing["status"], "model_unavailable")
+        self.assertIn("--download", res_missing["recovery_hint"])
+
+        fake_mods_ready = self._fake_faster_whisper_modules(download_side_effect=None)
+        with (
+            mock.patch.dict(sys.modules, fake_mods_ready),
+            mock.patch("shutil.which", return_value="/usr/bin/ffmpeg"),
+        ):
+            res_ready = audio.check_whisper()
+        self.assertTrue(res_ready["ready"])
+        self.assertEqual(res_ready["status"], "ready")
+        self.assertIsNone(res_ready["error_type"])
+
+
+class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
+    def setUp(self) -> None:
+        self.initial_board = _board_dict(
+            decisions=["ターゲットは20代〜30代の女性向け"],
+            requests=["字幕付きの紹介動画を入れたい"],
+            waiting_materials=["社員写真は来週支給予定"],
+            undecided=["お問い合わせフォームの必須項目"],
+        )
+
+    def test_chitchat_never_reclassifies_existing_items_even_if_llm_hallucinates_moves(self) -> None:
+        utterances = [
+            {"id": "u1", "seq_no": 1, "speaker": "参加者", "text": "字幕付きの紹介動画を入れたいです"},
+            {"id": "u2", "seq_no": 2, "speaker": "参加者", "text": "社員写真は来週支給予定です"},
+            {"id": "u3", "seq_no": 3, "speaker": "参加者", "text": "お問い合わせフォームの必須項目はどうしますか"},
+            {"id": "u4", "seq_no": 4, "speaker": "参加者", "text": "今日は外が雨で寒いですね"},
+        ]
+
+        # 1) LLMが誤って既存項目全部の移動・書き換えを delta で返した場合でも遮断されること
+        hallucinated_delta = {
+            "add": [
+                {"category": "decisions", "content": "字幕付きの案内動画は採用する"},
+            ],
+            "move": [
+                {"id": "B2", "to_category": "decisions"},
+                {"id": "B3", "to_category": "requests"},
+                {"id": "B4", "to_category": "waiting_materials"},
+            ],
+            "update": [
+                {"id": "B1", "content": "書き換えられた内容"},
+            ],
+            "remove": [{"id": "B2"}],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(hallucinated_delta, "llama3.1:latest"),
+        ):
+            board_after = agents.run_scribe(
+                meeting_id="m-14",
+                agenda="Web制作会議",
+                utterances=utterances,
+                current_board=self.initial_board,
+                use_mock=False,
+            )
+
+        self.assertEqual(board_after["decisions"], ["ターゲットは20代〜30代の女性向け"])
+        self.assertEqual(board_after["requests"], ["字幕付きの紹介動画を入れたい"])
+        self.assertEqual(board_after["waiting_materials"], ["社員写真は来週支給予定"])
+        self.assertEqual(board_after["undecided"], ["お問い合わせフォームの必須項目"])
+
+        # 保存済みMarkdownでも元の分類がそのまま保たれること
+        md = agents.build_markdown("架空会議1", "1. 構成", board_after, [], utterances)
+        self.assertIn("## クライアント要望\n- 字幕付きの紹介動画を入れたい", md)
+        self.assertIn("## 素材待ち・支給予定（次回引き継ぎ対象）\n- 社員写真は来週支給予定", md)
+
+        # 2) LLMが旧形式の全量ボードを返して分類を混ぜた場合でも遮断されること
+        hallucinated_full = {
+            "decisions": ["ターゲットは20代〜30代の女性向け", "字幕付きの紹介動画を入れたい"],
+            "requests": ["社員写真は来週支給予定"],
+            "waiting_materials": ["お問い合わせフォームの必須項目"],
+            "undecided": [],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(hallucinated_full, "llama3.1:latest"),
+        ):
+            board_after_full = agents.run_scribe(
+                meeting_id="m-14",
+                agenda="Web制作会議",
+                utterances=utterances,
+                current_board=self.initial_board,
+                use_mock=False,
+            )
+        self.assertEqual(board_after_full["requests"], ["字幕付きの紹介動画を入れたい"])
+        self.assertEqual(board_after_full["waiting_materials"], ["社員写真は来週支給予定"])
+        self.assertEqual(board_after_full["undecided"], ["お問い合わせフォームの必須項目"])
+
+    def test_explicit_decision_and_demonstrative_decision_do_update_target_item(self) -> None:
+        utterances_direct = [
+            {"id": "u1", "seq_no": 1, "speaker": "参加者", "text": "字幕付きの紹介動画は採用で決定しました"},
+        ]
+        delta_move = {
+            "add": [],
+            "move": [
+                {
+                    "id": "B2",
+                    "to_category": "decisions",
+                    "content": "字幕付きの紹介動画を採用",
+                },
+                # 無関係なB3の移動が混ざってもB3は保護されること
+                {"id": "B3", "to_category": "decisions"},
+            ],
+            "update": [],
+            "remove": [],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(delta_move, "llama3.1:latest"),
+        ):
+            board_direct = agents.run_scribe(
+                meeting_id="m-14",
+                agenda="Web制作会議",
+                utterances=utterances_direct,
+                current_board=self.initial_board,
+                use_mock=False,
+            )
+
+        self.assertEqual(
+            board_direct["decisions"],
+            ["ターゲットは20代〜30代の女性向け", "字幕付きの紹介動画を採用"],
+        )
+        self.assertEqual(board_direct["requests"], [])
+        self.assertEqual(board_direct["waiting_materials"], ["社員写真は来週支給予定"])
+        self.assertEqual(board_direct["undecided"], ["お問い合わせフォームの必須項目"])
+
+        # 指示語による決定（「それで決定しましょう」）
+        utterances_demo = [
+            {"id": "u1", "seq_no": 1, "speaker": "参加者", "text": "お問い合わせフォームの必須項目は名前とメールでどうですか？"},
+            {"id": "u2", "seq_no": 2, "speaker": "参加者", "text": "それで決定しましょう"},
+        ]
+        delta_demo = {
+            "add": [],
+            "move": [
+                {
+                    "id": "B4",
+                    "to_category": "decisions",
+                    "content": "お問い合わせフォームの必須項目は名前とメールに決定",
+                }
+            ],
+            "update": [],
+            "remove": [],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(delta_demo, "llama3.1:latest"),
+        ):
+            board_demo = agents.run_scribe(
+                meeting_id="m-14",
+                agenda="Web制作会議",
+                utterances=utterances_demo,
+                current_board=self.initial_board,
+                use_mock=False,
+            )
+        self.assertIn(
+            "お問い合わせフォームの必須項目は名前とメールに決定",
+            board_demo["decisions"],
+        )
+        self.assertEqual(board_demo["undecided"], [])
+        self.assertEqual(board_demo["requests"], ["字幕付きの紹介動画を入れたい"])
+
+    def test_unrelated_new_item_is_added_without_touching_existing_items(self) -> None:
+        utterances = [
+            {"id": "u1", "seq_no": 1, "speaker": "参加者", "text": "ロゴデータは来週水曜に支給予定です"},
+        ]
+        delta_add = {
+            "add": [{"category": "waiting_materials", "content": "ロゴデータは来週水曜に支給予定"}],
+            "move": [],
+            "update": [],
+            "remove": [],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(delta_add, "llama3.1:latest"),
+        ):
+            board_added = agents.run_scribe(
+                meeting_id="m-14",
+                agenda="Web制作会議",
+                utterances=utterances,
+                current_board=self.initial_board,
+                use_mock=False,
+            )
+        self.assertEqual(
+            board_added["waiting_materials"],
+            ["社員写真は来週支給予定", "ロゴデータは来週水曜に支給予定"],
+        )
+        self.assertEqual(board_added["requests"], ["字幕付きの紹介動画を入れたい"])
+        self.assertEqual(board_added["decisions"], ["ターゲットは20代〜30代の女性向け"])
+
+    def test_cross_category_whitespace_variant_and_same_text_preserved_in_board_and_markdown(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(tmpdir.name)
+        try:
+            db.init_db()
+            project_id = db.list_projects()[0]["id"]
+            created = db.create_meeting(
+                project_id=project_id,
+                title="別カテゴリ同文言保持テスト",
+                agenda="1. 確認",
+                duration_minutes=30,
+                carry_over=False,
+            )
+            meeting_id = created["meeting"]["id"]
+
+            # 決定事項に未ロック「紹介 動画」、要望に未ロック「紹介動画」を配置
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="decisions",
+                content="紹介 動画",
+                is_locked=False,
+            )
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="requests",
+                content="紹介動画",
+                is_locked=False,
+            )
+            # さらに別カテゴリに完全同一文言（片方ロック・片方未ロック）があるケースも同時検証
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="decisions",
+                content="ロゴ案",
+                is_locked=True,
+            )
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="waiting_materials",
+                content="ロゴ案",
+                is_locked=False,
+            )
+
+            utt = db.add_utterance(meeting_id, text="今日は天気が良くて暖かいですね", speaker="参加者")
+            detail = db.get_meeting_detail(meeting_id)
+
+            # 1) 書記モデルが差分形式の「変更なし」を返した場合
+            no_change_delta = {"add": [], "move": [], "update": [], "remove": []}
+            with mock.patch.object(
+                agents,
+                "_call_ollama_json_with_retry",
+                return_value=(no_change_delta, "llama3.1:latest"),
+            ):
+                new_plain = agents.run_scribe(
+                    meeting_id=meeting_id,
+                    agenda=detail["meeting"]["agenda"],
+                    utterances=detail["utterances"],
+                    current_board=detail["board"],
+                    use_mock=False,
+                    latest_utterance=utt,
+                )
+
+            self.assertEqual(new_plain["decisions"], ["紹介 動画", "ロゴ案"])
+            self.assertEqual(new_plain["requests"], ["紹介動画"])
+            self.assertEqual(new_plain["waiting_materials"], ["ロゴ案"])
+
+            synced_board = db.sync_board_from_scribe(meeting_id, new_plain)
+            self.assertEqual(
+                {it["content"] for it in synced_board["decisions"]},
+                {"紹介 動画", "ロゴ案"},
+            )
+            self.assertEqual([it["content"] for it in synced_board["requests"]], ["紹介動画"])
+            self.assertEqual([it["content"] for it in synced_board["waiting_materials"]], ["ロゴ案"])
+
+            # 2) 書記モデルが旧形式の「変更なし」を返した場合でも両方が残ること
+            detail2 = db.get_meeting_detail(meeting_id)
+            no_change_full = {
+                "decisions": ["紹介 動画", "ロゴ案"],
+                "requests": ["紹介動画"],
+                "waiting_materials": ["ロゴ案"],
+                "undecided": [],
+            }
+            with mock.patch.object(
+                agents,
+                "_call_ollama_json_with_retry",
+                return_value=(no_change_full, "llama3.1:latest"),
+            ):
+                new_plain_full = agents.run_scribe(
+                    meeting_id=meeting_id,
+                    agenda=detail2["meeting"]["agenda"],
+                    utterances=detail2["utterances"],
+                    current_board=detail2["board"],
+                    use_mock=False,
+                    latest_utterance=utt,
+                )
+            synced_board2 = db.sync_board_from_scribe(meeting_id, new_plain_full)
+            self.assertEqual(
+                {it["content"] for it in synced_board2["decisions"]},
+                {"紹介 動画", "ロゴ案"},
+            )
+            self.assertEqual([it["content"] for it in synced_board2["requests"]], ["紹介動画"])
+            self.assertEqual([it["content"] for it in synced_board2["waiting_materials"]], ["ロゴ案"])
+
+            # 保存済みMarkdown（complete_meeting_summary 後の summary_markdown）にも両方が残ること
+            detail_final = db.get_meeting_detail(meeting_id)
+            sum_res = agents.run_summarizer(
+                meeting_id=meeting_id,
+                title=detail_final["meeting"]["title"],
+                agenda=detail_final["meeting"]["agenda"],
+                utterances=detail_final["utterances"],
+                current_board=detail_final["board"],
+                use_mock=True,
+                agenda_state=detail_final["agenda_state"],
+            )
+            db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
+            saved_md = db.get_meeting_detail(meeting_id)["meeting"]["summary_markdown"]
+            decisions_section = saved_md.split("## 決定事項\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertIn("- 紹介 動画", decisions_section)
+            self.assertIn("- ロゴ案", decisions_section)
+            self.assertIn("## クライアント要望\n- 紹介動画", saved_md)
+            self.assertIn("## 素材待ち・支給予定（次回引き継ぎ対象）\n- ロゴ案", saved_md)
+        finally:
+            config.DATA_DIR = orig_data_dir
+            tmpdir.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()
