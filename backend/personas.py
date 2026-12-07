@@ -84,11 +84,11 @@ PERSONAS: dict[str, FacilitatorPersona] = {
             "会議の発言を記録しながら、論点整理と最後のまとめをサポートします。"
             "ご用の際は「朝倉さん」と声をかけてくださいね。"
         ),
-        default_speaker_id=30,
+        default_speaker_id=20,
         voice_options=(
-            VoiceOption(30, "No.7（アナウンス）", "ニュース・定番アナウンサー調"),
-            VoiceOption(20, "もち子さん（ノーマル）", "柔らかく穏やか"),
-            VoiceOption(16, "九州そら（ノーマル）", "爽やかで丁寧"),
+            VoiceOption(20, "もち子さん（ノーマル）", "柔らかく親しみやすい"),
+            VoiceOption(46, "小夜/SAYO（ノーマル）", "透明感があり自然"),
+            VoiceOption(10, "雨晴はう（ノーマル）", "明るく爽やか"),
         ),
     ),
     "minase": FacilitatorPersona(

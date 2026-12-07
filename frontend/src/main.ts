@@ -48,11 +48,11 @@ const DEFAULT_PERSONA_VOICE_PRESETS: Record<AnnouncerPresetId, PersonaVoicePrese
     ],
   },
   asakura: {
-    default_speaker_id: 30,
+    default_speaker_id: 20,
     options: [
-      { speaker_id: 30, label: "No.7（アナウンス）", description: "ニュース・定番アナウンサー調" },
-      { speaker_id: 20, label: "もち子さん（ノーマル）", description: "柔らかく穏やか" },
-      { speaker_id: 16, label: "九州そら（ノーマル）", description: "爽やかで丁寧" },
+      { speaker_id: 20, label: "もち子さん（ノーマル）", description: "柔らかく親しみやすい" },
+      { speaker_id: 46, label: "小夜/SAYO（ノーマル）", description: "透明感があり自然" },
+      { speaker_id: 10, label: "雨晴はう（ノーマル）", description: "明るく爽やか" },
     ],
   },
   minase: {

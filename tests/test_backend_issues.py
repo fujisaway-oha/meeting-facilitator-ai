@@ -704,16 +704,18 @@ class TestPersonaVoicesAndSynthesis(unittest.TestCase):
         presets = personas.list_persona_voice_presets()
         self.assertEqual(set(presets.keys()), {"hinata", "asakura", "minase"})
         self.assertEqual(personas.resolve_speaker_id("hinata"), 8)
-        self.assertEqual(personas.resolve_speaker_id("asakura"), 30)
+        self.assertEqual(personas.resolve_speaker_id("asakura"), 20)
         self.assertEqual(personas.resolve_speaker_id("minase"), 14)
 
         # 各アバターで許可された選択肢はそのまま採用される
         self.assertEqual(personas.resolve_speaker_id("hinata", 70), 70)
-        self.assertEqual(personas.resolve_speaker_id("asakura", 20), 20)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 46), 46)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 10), 10)
         self.assertEqual(personas.resolve_speaker_id("minase", 23), 23)
 
         # 別アバター用の話者IDや未定義IDは当該アバターの標準話者IDへフォールバック
-        self.assertEqual(personas.resolve_speaker_id("hinata", 30), 8)
+        self.assertEqual(personas.resolve_speaker_id("hinata", 20), 8)
+        self.assertEqual(personas.resolve_speaker_id("asakura", 30), 20)
         self.assertEqual(personas.resolve_speaker_id("minase", 9999), 14)
 
     def test_synthesize_voicevox_uses_speaker_id_cache_and_fallback(self) -> None:
