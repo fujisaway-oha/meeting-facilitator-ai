@@ -16,6 +16,7 @@ import {
   type AnnouncerPresetId,
   type AvatarRenderMode,
 } from "./avatar/AvatarRenderer";
+import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
 
 const ECHO_TAIL_GUARD_MS = 300;
 const RECENT_HUD_COUNT = 4;
@@ -81,8 +82,39 @@ let currentSocket: WebSocket | null = null;
 let mediaRecorder: MediaRecorder | null = null;
 let recordedChunks: BlobPart[] = [];
 let voiceTalkRecorder: MediaRecorder | null = null;
-let whisperMissingWarned = false;
+let whisperWarnedKey = "";
 let missingOllamaModelsWarnedKey = "";
+const meetingSession = new MeetingSessionGuard();
+let continuousRestartTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isAbortError(err: unknown): boolean {
+  return (err as { name?: string } | null)?.name === "AbortError";
+}
+
+function scheduleContinuousVoiceRestart(
+  sessionToken: number,
+  targetMeetingId: string,
+  delayMs: number,
+): void {
+  meetingSession.clearTimer(continuousRestartTimer);
+  continuousRestartTimer = meetingSession.scheduleTimer(
+    sessionToken,
+    targetMeetingId,
+    delayMs,
+    () => {
+      continuousRestartTimer = null;
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+      if (
+        $<HTMLInputElement>("continuousTalkCheck").checked &&
+        !isCurrentMeetingCompleted() &&
+        !echoGateActive &&
+        !voiceTalkRecorder
+      ) {
+        void startOrStopVoiceConversation();
+      }
+    },
+  );
+}
 
 interface ConfiguredModelsInfo {
   roles: Record<string, { model: string; available: boolean | null }>;
@@ -335,7 +367,15 @@ async function playFacilitatorVoice(
   text: string,
   audioUrl: string | null,
   onComplete?: () => void,
+  expectedSessionToken?: number,
+  expectedMeetingId?: string,
 ): Promise<void> {
+  const token = expectedSessionToken ?? meetingSession.currentToken;
+  const targetMeetingId = expectedMeetingId ?? currentMeetingId;
+  if (!meetingSession.isCurrent(token, targetMeetingId)) {
+    return;
+  }
+
   setSubtitleText(text);
   if (!soundEnabled) {
     avatar.setState("idle");
@@ -348,15 +388,22 @@ async function playFacilitatorVoice(
   avatar.setState("speaking");
 
   let settled = false;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
   const releaseGateAfterTail = () => {
     if (settled) return;
     settled = true;
+    meetingSession.clearTimer(safetyTimer);
+    safetyTimer = null;
     stopActiveFacilitatorPlayback();
-    window.setTimeout(() => {
+    if (!meetingSession.isCurrent(token, targetMeetingId)) {
+      return;
+    }
+    meetingSession.scheduleTimer(token, targetMeetingId, ECHO_TAIL_GUARD_MS, () => {
+      if (!meetingSession.isCurrent(token, targetMeetingId)) return;
       setEchoGate(false);
       avatar.setState("idle");
       if (onComplete) onComplete();
-    }, ECHO_TAIL_GUARD_MS);
+    });
   };
 
   if (audioUrl) {
@@ -375,6 +422,10 @@ async function playFacilitatorVoice(
           if (playbackAudioCtx.state === "suspended") {
             await playbackAudioCtx.resume();
           }
+          if (!meetingSession.isCurrent(token, targetMeetingId)) {
+            stopActiveFacilitatorPlayback();
+            return;
+          }
           const sourceNode = playbackAudioCtx.createMediaElementSource(audioEl);
           sourceNode.connect(playbackAudioCtx.destination);
           activePlaybackSource = sourceNode;
@@ -384,12 +435,19 @@ async function playFacilitatorVoice(
         }
       }
 
+      if (!meetingSession.isCurrent(token, targetMeetingId)) {
+        stopActiveFacilitatorPlayback();
+        return;
+      }
       audioEl.onended = releaseGateAfterTail;
       audioEl.onerror = releaseGateAfterTail;
       await audioEl.play();
       return;
     } catch (err) {
       stopActiveFacilitatorPlayback();
+      if (!meetingSession.isCurrent(token, targetMeetingId)) {
+        return;
+      }
       const errName = (err as { name?: string } | null)?.name;
       if (errName === "NotAllowedError") {
         showToast(
@@ -403,14 +461,24 @@ async function playFacilitatorVoice(
     }
   }
 
+  if (!meetingSession.isCurrent(token, targetMeetingId)) {
+    return;
+  }
+
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
     const uttr = new SpeechSynthesisUtterance(text);
     uttr.lang = "ja-JP";
     const fallbackTimeoutMs = Math.max(8000, text.length * 320);
-    const safetyTimer = window.setTimeout(releaseGateAfterTail, fallbackTimeoutMs);
+    safetyTimer = meetingSession.scheduleTimer(
+      token,
+      targetMeetingId,
+      fallbackTimeoutMs,
+      releaseGateAfterTail,
+    );
     const finishSpeech = () => {
-      window.clearTimeout(safetyTimer);
+      meetingSession.clearTimer(safetyTimer);
+      safetyTimer = null;
       releaseGateAfterTail();
     };
     uttr.onend = finishSpeech;
@@ -450,15 +518,19 @@ function openBoardItemModal(item?: BoardItem): void {
 
 async function deleteBoardItem(item: BoardItem): Promise<void> {
   if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  const sessionToken = meetingSession.currentToken;
+  const targetMeetingId = currentMeetingId;
   try {
     const res = await apiJson<{ board: BoardMap }>(
-      `/api/meetings/${currentMeetingId}/board-items/${item.id}`,
-      { method: "DELETE" },
+      `/api/meetings/${targetMeetingId}/board-items/${item.id}`,
+      { method: "DELETE", signal: meetingSession.currentSignal },
     );
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
     currentBoard = res.board;
     renderBoard(currentBoard);
     showToast("ボード項目を削除しました。", "info");
   } catch (err) {
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
     showToast((err as Error).message, "error");
   }
 }
@@ -685,14 +757,20 @@ function openReportModal(
   $<HTMLButtonElement>("closeReportDialogBtn").focus();
 }
 
-function connectMeetingSocket(meetingId: string): void {
+function connectMeetingSocket(meetingId: string, sessionToken: number): void {
   if (currentSocket) {
+    currentSocket.onmessage = null;
+    currentSocket.onclose = null;
+    currentSocket.onerror = null;
     currentSocket.close();
     currentSocket = null;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${window.location.host}/ws/meetings/${meetingId}`);
   ws.onmessage = (ev) => {
+    if (ws !== currentSocket || !meetingSession.isCurrent(sessionToken, meetingId)) {
+      return;
+    }
     try {
       const msg = JSON.parse(ev.data);
       if (msg.event === "utterance.created" && msg.data?.utterance) {
@@ -791,7 +869,16 @@ async function refreshHealth(): Promise<void> {
   const h = await apiJson<{
     ollama: { connected: boolean; models: string[] };
     voicevox: { connected: boolean; version?: string };
-    whisper?: { model: string; device: string; ready?: boolean };
+    whisper?: {
+      model: string;
+      device: string;
+      compute_type?: string;
+      ready?: boolean;
+      status?: "ready" | "model_unavailable" | "runtime_error";
+      error_type?: string | null;
+      message?: string;
+      recovery_hint?: string;
+    };
     configured_models?: ConfiguredModelsInfo;
     has_custom_videos: boolean;
     has_vrm_model?: boolean;
@@ -804,16 +891,18 @@ async function refreshHealth(): Promise<void> {
 
   if (h.whisper) {
     if (h.whisper.ready === false) {
-      if (!whisperMissingWarned) {
-        whisperMissingWarned = true;
-        showToast(
-          `Whisperモデル（${h.whisper.model}）が未ダウンロードです。オフライン環境では音声認識できないため、オンライン時に事前ダウンロードしてください。`,
-          "error",
-          9000,
-        );
+      const wStatus = h.whisper.status || "model_unavailable";
+      const key = `${wStatus}:${h.whisper.message || ""}`;
+      if (whisperWarnedKey !== key) {
+        whisperWarnedKey = key;
+        const msg =
+          wStatus === "runtime_error"
+            ? `Whisper実行環境エラー: ${h.whisper.message || "実行環境を確認してください。"} ${h.whisper.recovery_hint || ""}`.trim()
+            : `Whisperモデル（${h.whisper.model}）が未ダウンロードです。${h.whisper.recovery_hint || "オンライン時に事前ダウンロードしてください。"}`.trim();
+        showToast(msg, "error", 10000);
       }
     } else if (h.whisper.ready === true) {
-      whisperMissingWarned = false;
+      whisperWarnedKey = "";
     }
   }
 
@@ -1569,6 +1658,8 @@ async function runAgendaCommand(
   body: Record<string, unknown> = {},
 ): Promise<void> {
   if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  const sessionToken = meetingSession.currentToken;
+  const targetMeetingId = currentMeetingId;
   const shouldSpeak = endpoint === "start" || endpoint === "next" || Boolean(body.speak);
   if (shouldSpeak) {
     hasStartedDialogue = true;
@@ -1585,8 +1676,9 @@ async function runAgendaCommand(
       spoken_message?: string;
       next_focus?: string;
       audio_url?: string | null;
-    }>(`/api/meetings/${currentMeetingId}/agenda/${endpoint}`, {
+    }>(`/api/meetings/${targetMeetingId}/agenda/${endpoint}`, {
       method: "POST",
+      signal: meetingSession.currentSignal,
       body: JSON.stringify({
         ...body,
         ...(shouldSpeak
@@ -1599,6 +1691,8 @@ async function runAgendaCommand(
       }),
     });
 
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+
     applyAgendaState(res.agenda_state);
     if (endpoint === "start") {
       $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingCompleted();
@@ -1610,14 +1704,25 @@ async function runAgendaCommand(
     }
 
     if (shouldSpeak && res.spoken_message) {
-      await playFacilitatorVoice(res.spoken_message, res.audio_url || null, () => {
-        localVoiceActionInFlight = false;
-      });
+      await playFacilitatorVoice(
+        res.spoken_message,
+        res.audio_url || null,
+        () => {
+          if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+            localVoiceActionInFlight = false;
+          }
+        },
+        sessionToken,
+        targetMeetingId,
+      );
     } else if (shouldSpeak) {
       localVoiceActionInFlight = false;
       avatar.setState("idle");
     }
   } catch (err) {
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) {
+      return;
+    }
     if (shouldSpeak) {
       localVoiceActionInFlight = false;
       avatar.setState("idle");
@@ -1634,6 +1739,8 @@ async function dispatchAutoAgendaNotify(
   eventType: "warning" | "overtime",
 ): Promise<void> {
   if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  const sessionToken = meetingSession.currentToken;
+  const targetMeetingId = currentMeetingId;
   localSentAutoEvents.add(`${itemId}:${eventType}`);
   pendingAutoNotify = null;
   autoNotifyInFlight = true;
@@ -1648,8 +1755,9 @@ async function dispatchAutoAgendaNotify(
       spoken_message?: string;
       next_focus?: string;
       audio_url?: string | null;
-    }>(`/api/meetings/${currentMeetingId}/agenda/auto-notify`, {
+    }>(`/api/meetings/${targetMeetingId}/agenda/auto-notify`, {
       method: "POST",
+      signal: meetingSession.currentSignal,
       body: JSON.stringify({
         item_id: itemId,
         event_type: eventType,
@@ -1658,6 +1766,8 @@ async function dispatchAutoAgendaNotify(
         facilitator_id: currentAnnouncerPreset,
       }),
     });
+
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
 
     applyAgendaState(res.agenda_state);
     if (!res.triggered) {
@@ -1681,11 +1791,22 @@ async function dispatchAutoAgendaNotify(
       "info",
     );
 
-    await playFacilitatorVoice(res.spoken_message || "", res.audio_url || null, () => {
-      localVoiceActionInFlight = false;
-      autoNotifyInFlight = false;
-    });
+    await playFacilitatorVoice(
+      res.spoken_message || "",
+      res.audio_url || null,
+      () => {
+        if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+          localVoiceActionInFlight = false;
+          autoNotifyInFlight = false;
+        }
+      },
+      sessionToken,
+      targetMeetingId,
+    );
   } catch (err) {
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) {
+      return;
+    }
     localVoiceActionInFlight = false;
     autoNotifyInFlight = false;
     avatar.setState("idle");
@@ -1749,29 +1870,106 @@ function tickAgendaTimer(): void {
   }
 }
 
+function resetRecordingButtonsUi(): void {
+  const recordBtn = document.getElementById("recordBtn") as HTMLButtonElement | null;
+  if (recordBtn) {
+    recordBtn.classList.remove("recording");
+    recordBtn.textContent = "🎤 発言のみ記録";
+    recordBtn.disabled = false;
+  }
+  const voiceTalkBtn = document.getElementById("voiceTalkBtn") as HTMLButtonElement | null;
+  if (voiceTalkBtn) {
+    voiceTalkBtn.classList.remove("listening");
+    voiceTalkBtn.textContent = "🎙️ 声でAIと話す";
+    voiceTalkBtn.disabled = false;
+  }
+  const continuousCheck = document.getElementById("continuousTalkCheck") as HTMLInputElement | null;
+  if (continuousCheck) {
+    continuousCheck.checked = false;
+  }
+}
+
+function closeMeetingDialogs(): void {
+  const dialogIds = [
+    "addBoardDialog",
+    "reportDialog",
+    "boardDrawer",
+    "logDrawer",
+    "settingsDrawer",
+    "agendaDrawer",
+  ];
+  for (const id of dialogIds) {
+    const dlg = document.getElementById(id) as HTMLDialogElement | null;
+    if (dlg?.open) {
+      dlg.close();
+    }
+  }
+}
+
+function clearMeetingDisplayState(): void {
+  currentMeetingId = "";
+  currentMeeting = null;
+  currentUtterances = [];
+  currentBoard = emptyBoard();
+  currentAgendaState = null;
+  editingBoardItemId = null;
+  const heard = document.getElementById("userHeardText");
+  if (heard) {
+    heard.hidden = true;
+    heard.textContent = "";
+  }
+  const subtitle = document.getElementById("subtitleText");
+  if (subtitle) {
+    subtitle.hidden = true;
+    subtitle.textContent = "";
+  }
+}
+
 function stopActiveAudioAndSockets(): void {
+  meetingSession.leaveSession();
+  continuousRestartTimer = null;
   stopAgendaTicker();
   stopActiveFacilitatorPlayback();
+  echoGateActive = false;
+  localVoiceActionInFlight = false;
+  voiceTalkManualStop = false;
   pendingAutoNotify = null;
   autoNotifyInFlight = false;
   localSentAutoEvents.clear();
   if (mediaRecorder && mediaRecorder.state === "recording") {
-    mediaRecorder.stop();
+    try {
+      mediaRecorder.stop();
+    } catch {
+      // ignore stop errors on teardown
+    }
   }
+  mediaRecorder = null;
   if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
-    voiceTalkRecorder.stop();
+    try {
+      voiceTalkRecorder.stop();
+    } catch {
+      // ignore stop errors on teardown
+    }
   }
+  voiceTalkRecorder = null;
   if ("speechSynthesis" in window) {
     window.speechSynthesis.cancel();
   }
   if (currentSocket) {
+    currentSocket.onmessage = null;
+    currentSocket.onclose = null;
+    currentSocket.onerror = null;
     currentSocket.close();
     currentSocket = null;
   }
+  resetRecordingButtonsUi();
+  avatar.setState("idle");
 }
 
 function showAuthView(): void {
   stopActiveAudioAndSockets();
+  closeMeetingDialogs();
+  clearMeetingDisplayState();
   avatar.setActive?.(false);
   $<HTMLElement>("lobbyView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
@@ -1780,6 +1978,8 @@ function showAuthView(): void {
 
 async function enterLobbyView(preferredProjectId?: string): Promise<void> {
   stopActiveAudioAndSockets();
+  closeMeetingDialogs();
+  clearMeetingDisplayState();
   avatar.setActive?.(false);
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
@@ -1789,15 +1989,24 @@ async function enterLobbyView(preferredProjectId?: string): Promise<void> {
 }
 
 async function selectMeeting(meetingId: string): Promise<void> {
+  stopActiveAudioAndSockets();
+  closeMeetingDialogs();
+  const { token: sessionToken, signal } = meetingSession.enterSession(meetingId);
   currentMeetingId = meetingId;
-  localSentAutoEvents.clear();
-  pendingAutoNotify = null;
+  currentMeeting = null;
+  currentUtterances = [];
+  currentBoard = emptyBoard();
+  currentAgendaState = null;
+  editingBoardItemId = null;
+
   const detail = await apiJson<{
     meeting: MeetingSummaryInfo;
     utterances: Utterance[];
     board: BoardMap;
     agenda_state?: AgendaState;
-  }>(`/api/meetings/${meetingId}`);
+  }>(`/api/meetings/${meetingId}`, { signal });
+
+  if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
 
   currentMeeting = detail.meeting;
   currentProjectId = detail.meeting.project_id;
@@ -1813,11 +2022,12 @@ async function selectMeeting(meetingId: string): Promise<void> {
   renderUtterances(currentUtterances);
   applyAgendaState(detail.agenda_state || null);
   applyMeetingEditableState();
-  connectMeetingSocket(meetingId);
+  connectMeetingSocket(meetingId, sessionToken);
 }
 
 async function speakStartupGreeting(meetingId: string): Promise<void> {
-  if (!meetingId || isCurrentMeetingCompleted() || currentMeetingId !== meetingId) return;
+  const sessionToken = meetingSession.currentToken;
+  if (!meetingId || isCurrentMeetingCompleted() || !meetingSession.isCurrent(sessionToken, meetingId)) return;
   localVoiceActionInFlight = true;
   try {
     const res = await apiJson<{
@@ -1826,22 +2036,35 @@ async function speakStartupGreeting(meetingId: string): Promise<void> {
       audio_url?: string | null;
     }>(`/api/meetings/${meetingId}/greet`, {
       method: "POST",
+      signal: meetingSession.currentSignal,
       body: JSON.stringify({ facilitator_id: currentAnnouncerPreset }),
     });
-    if (res.skipped || !res.spoken_message || currentMeetingId !== meetingId) {
+    if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
+    if (res.skipped || !res.spoken_message) {
       localVoiceActionInFlight = false;
       return;
     }
-    await playFacilitatorVoice(res.spoken_message, res.audio_url || null, () => {
-      localVoiceActionInFlight = false;
-    });
+    await playFacilitatorVoice(
+      res.spoken_message,
+      res.audio_url || null,
+      () => {
+        if (meetingSession.isCurrent(sessionToken, meetingId)) {
+          localVoiceActionInFlight = false;
+        }
+      },
+      sessionToken,
+      meetingId,
+    );
   } catch {
+    if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
     localVoiceActionInFlight = false;
     avatar.setState("idle");
   }
 }
 
 async function enterMeetingStage(meetingId: string): Promise<void> {
+  stopActiveAudioAndSockets();
+  closeMeetingDialogs();
   hasStartedDialogue = false;
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("lobbyView").hidden = true;
@@ -1854,6 +2077,8 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
   avatar.setActive?.(true);
   await refreshHealth();
   await selectMeeting(meetingId);
+
+  if (currentMeetingId !== meetingId) return;
 
   $<HTMLParagraphElement>("userHeardText").hidden = true;
   setSubtitleText(
@@ -1874,28 +2099,61 @@ async function toggleRecording(): Promise<void> {
     return;
   }
 
+  const sessionToken = meetingSession.currentToken;
+  const targetMeetingId = currentMeetingId;
+  const signal = meetingSession.currentSignal;
+
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
-    recordedChunks = [];
-    mediaRecorder = new MediaRecorder(stream);
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
 
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) recordedChunks.push(e.data);
+    recordedChunks = [];
+    const rec = new MediaRecorder(stream);
+    mediaRecorder = rec;
+    let cancelled = false;
+    const unregisterCancel = meetingSession.registerCancelable(() => {
+      cancelled = true;
+      stream.getTracks().forEach((t) => t.stop());
+      if (rec.state === "recording") {
+        try {
+          rec.stop();
+        } catch {
+          // ignore stop error during teardown
+        }
+      }
+      if (mediaRecorder === rec) {
+        mediaRecorder = null;
+      }
+    });
+
+    rec.ondataavailable = (e) => {
+      if (!cancelled && e.data.size > 0) recordedChunks.push(e.data);
     };
 
-    mediaRecorder.onstop = async () => {
+    rec.onstop = async () => {
+      unregisterCancel();
       stream.getTracks().forEach((t) => t.stop());
+      if (mediaRecorder === rec) {
+        mediaRecorder = null;
+      }
+      if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+        return;
+      }
+
       recordBtn.classList.remove("recording");
       recordBtn.textContent = "🎤 発言のみ記録";
       hint.hidden = false;
       hint.textContent = "Whisperで文字起こし ＆ ボード整理中...";
       avatar.setState("thinking");
 
-      const blob = new Blob(recordedChunks, { type: mediaRecorder?.mimeType || "audio/webm" });
+      const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
       if (blob.size === 0) {
-        const retryMsg = "音声をうまく聞き取れませんでした。もう一度言ってください。";
+        const retryMsg = "音声をうまく聞き取れませんでした。マイク入力を確認のうえ、もう一度はっきり話し直してください。";
         hint.hidden = false;
         hint.textContent = retryMsg;
         showToast(retryMsg, "info", 6000);
@@ -1916,7 +2174,11 @@ async function toggleRecording(): Promise<void> {
           transcribed_text: string;
           utterance?: Utterance;
           board?: BoardMap;
-        }>(`/api/meetings/${currentMeetingId}/audio`, { method: "POST", body: fd });
+        }>(`/api/meetings/${targetMeetingId}/audio`, { method: "POST", body: fd, signal });
+
+        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+          return;
+        }
 
         if (!res.skipped) {
           if (res.utterance) appendUtteranceLocal(res.utterance);
@@ -1935,21 +2197,30 @@ async function toggleRecording(): Promise<void> {
             : "無音のためスキップしました";
         }
       } catch (err) {
-        showToast((err as Error).message, "error", 9000);
-        hint.textContent = "文字起こしエラー";
+        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) {
+          return;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        showToast(errMsg, "error", 10000);
+        hint.hidden = false;
+        hint.textContent = errMsg;
       } finally {
-        avatar.setState("idle");
+        if (!cancelled && meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+          avatar.setState("idle");
+        }
       }
     };
 
-    mediaRecorder.start();
+    rec.start();
     avatar.setState("listening");
     recordBtn.classList.add("recording");
     recordBtn.textContent = "⏹ 記録停止して送信";
     hint.hidden = false;
     hint.textContent = "🔴 会議発言を録音中... もう一度「記録停止」を押すと議事ボードへ反映します";
   } catch {
-    showToast("マイクへのアクセスを許可してください。", "error");
+    if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      showToast("マイクへのアクセスを許可してください。", "error");
+    }
   }
 }
 
@@ -1967,14 +2238,27 @@ async function startOrStopVoiceConversation(): Promise<void> {
   }
 
   voiceTalkManualStop = false;
+  const sessionToken = meetingSession.currentToken;
+  const targetMeetingId = currentMeetingId;
+  const signal = meetingSession.currentSignal;
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
 
     const audioCtx = new AudioContext();
     await audioCtx.resume();
+    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      audioCtx.close().catch(() => {});
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
     const source = audioCtx.createMediaStreamSource(stream);
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
@@ -1990,6 +2274,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
     let silenceStart = 0;
     const recordStartedAt = performance.now();
     let monitorTimer = 0;
+    let cancelled = false;
 
     const stopMonitor = () => {
       if (monitorTimer) {
@@ -2000,7 +2285,33 @@ async function startOrStopVoiceConversation(): Promise<void> {
       stream.getTracks().forEach((t) => t.stop());
     };
 
+    const unregisterCancel = meetingSession.registerCancelable(() => {
+      cancelled = true;
+      stopMonitor();
+      if (rec.state === "recording") {
+        try {
+          rec.stop();
+        } catch {
+          // ignore stop error during teardown
+        }
+      }
+      if (voiceTalkRecorder === rec) {
+        voiceTalkRecorder = null;
+      }
+    });
+
     monitorTimer = window.setInterval(() => {
+      if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+        stopMonitor();
+        if (rec.state === "recording") {
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
       if (rec.state !== "recording") return;
       analyser.getFloatTimeDomainData(pcm);
       let sumSq = 0;
@@ -2027,12 +2338,19 @@ async function startOrStopVoiceConversation(): Promise<void> {
     }, 100);
 
     rec.ondataavailable = (ev) => {
-      if (ev.data.size > 0) chunks.push(ev.data);
+      if (!cancelled && ev.data.size > 0) chunks.push(ev.data);
     };
 
     rec.onstop = async () => {
+      unregisterCancel();
       stopMonitor();
-      voiceTalkRecorder = null;
+      if (voiceTalkRecorder === rec) {
+        voiceTalkRecorder = null;
+      }
+      if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+        return;
+      }
+
       btn.classList.remove("listening");
       btn.textContent = "🎙️ 声でAIと話す";
 
@@ -2040,16 +2358,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
         avatar.setState("idle");
         const continuousOn = $<HTMLInputElement>("continuousTalkCheck").checked;
         if (timedOutSilence && continuousOn && !voiceTalkManualStop && !isCurrentMeetingCompleted()) {
-          window.setTimeout(() => {
-            if (
-              $<HTMLInputElement>("continuousTalkCheck").checked &&
-              !isCurrentMeetingCompleted() &&
-              !echoGateActive &&
-              !voiceTalkRecorder
-            ) {
-              void startOrStopVoiceConversation();
-            }
-          }, 150);
+          scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 150);
           return;
         }
         hint.hidden = false;
@@ -2096,10 +2405,15 @@ async function startOrStopVoiceConversation(): Promise<void> {
           board?: BoardMap;
           agenda_state?: AgendaState;
           facilitator_name?: string;
-        }>(`/api/meetings/${currentMeetingId}/voice-chat`, {
+        }>(`/api/meetings/${targetMeetingId}/voice-chat`, {
           method: "POST",
           body: fd,
+          signal,
         });
+
+        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+          return;
+        }
 
         btn.disabled = isCurrentMeetingCompleted();
 
@@ -2113,16 +2427,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
             showToast(retryMsg, "info", 6000);
           }
           if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
-            window.setTimeout(() => {
-              if (
-                $<HTMLInputElement>("continuousTalkCheck").checked &&
-                !isCurrentMeetingCompleted() &&
-                !echoGateActive &&
-                !voiceTalkRecorder
-              ) {
-                void startOrStopVoiceConversation();
-              }
-            }, retryMsg ? 600 : 150);
+            scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, retryMsg ? 600 : 150);
             return;
           }
           if (!retryMsg) {
@@ -2156,16 +2461,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           hint.hidden = false;
           hint.textContent = `📝 議事ボードへ記録しました（「${surname}さん」と呼びかけると音声で回答します）`;
           if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
-            window.setTimeout(() => {
-              if (
-                $<HTMLInputElement>("continuousTalkCheck").checked &&
-                !isCurrentMeetingCompleted() &&
-                !echoGateActive &&
-                !voiceTalkRecorder
-              ) {
-                void startOrStopVoiceConversation();
-              }
-            }, 150);
+            scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 150);
           }
           return;
         }
@@ -2182,19 +2478,30 @@ async function startOrStopVoiceConversation(): Promise<void> {
         }
 
         hint.textContent = "🔊 AIファシリテーターが発話中...";
-        await playFacilitatorVoice(res.spoken_message || "", res.audio_url || null, () => {
-          localVoiceActionInFlight = false;
-          if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
-            startOrStopVoiceConversation();
-          }
-        });
+        await playFacilitatorVoice(
+          res.spoken_message || "",
+          res.audio_url || null,
+          () => {
+            if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+            localVoiceActionInFlight = false;
+            if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
+              scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 0);
+            }
+          },
+          sessionToken,
+          targetMeetingId,
+        );
       } catch (err) {
+        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) {
+          return;
+        }
         localVoiceActionInFlight = false;
         btn.disabled = isCurrentMeetingCompleted();
         avatar.setState("idle");
+        const errMsg = err instanceof Error ? err.message : String(err);
         hint.hidden = false;
-        hint.textContent = "音声対話エラーが発生しました";
-        showToast((err as Error).message, "error", 9000);
+        hint.textContent = errMsg;
+        showToast(errMsg, "error", 10000);
       }
     };
 
@@ -2209,7 +2516,9 @@ async function startOrStopVoiceConversation(): Promise<void> {
         ? "🎤 話しかけてください（例：「こんにちは」「未決定事項を教えて」「会議を締めてください」）"
         : `🎤 聞き取り中（通常会話はボードへ自動記録／「${activeSurname}さん、論点整理して」と呼ぶと回答）`;
   } catch {
-    showToast("マイクの使用をブラウザで「許可」してください。", "error");
+    if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      showToast("マイクの使用をブラウザで「許可」してください。", "error");
+    }
   }
 }
 
@@ -2612,6 +2921,8 @@ function bindEvents(): void {
       showToast("完了済みの会議では残り時間声かけを実行できません。", "error");
       return;
     }
+    const sessionToken = meetingSession.currentToken;
+    const targetMeetingId = currentMeetingId;
     hasStartedDialogue = true;
     localVoiceActionInFlight = true;
     avatar.setState("thinking");
@@ -2620,8 +2931,9 @@ function bindEvents(): void {
         spoken_message: string;
         next_focus: string;
         audio_url: string | null;
-      }>(`/api/meetings/${currentMeetingId}/facilitate`, {
+      }>(`/api/meetings/${targetMeetingId}/facilitate`, {
         method: "POST",
+        signal: meetingSession.currentSignal,
         body: JSON.stringify({
           remaining_minutes: Number($<HTMLInputElement>("remainingInput").value) || 15,
           question,
@@ -2630,10 +2942,20 @@ function bindEvents(): void {
           facilitator_id: currentAnnouncerPreset,
         }),
       });
-      await playFacilitatorVoice(res.spoken_message, res.audio_url, () => {
-        localVoiceActionInFlight = false;
-      });
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+      await playFacilitatorVoice(
+        res.spoken_message,
+        res.audio_url,
+        () => {
+          if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+            localVoiceActionInFlight = false;
+          }
+        },
+        sessionToken,
+        targetMeetingId,
+      );
     } catch (err) {
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
       localVoiceActionInFlight = false;
       avatar.setState("idle");
       showToast((err as Error).message, "error");
@@ -2644,6 +2966,8 @@ function bindEvents(): void {
 
   $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
     if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+    const sessionToken = meetingSession.currentToken;
+    const targetMeetingId = currentMeetingId;
     hasStartedDialogue = true;
     localVoiceActionInFlight = true;
     avatar.setState("thinking");
@@ -2654,14 +2978,17 @@ function bindEvents(): void {
         markdown_report: string;
         audio_url: string | null;
         agenda_state?: AgendaState;
-      }>(`/api/meetings/${currentMeetingId}/summarize`, {
+      }>(`/api/meetings/${targetMeetingId}/summarize`, {
         method: "POST",
+        signal: meetingSession.currentSignal,
         body: JSON.stringify({
           model: $<HTMLInputElement>("modelInput").value.trim(),
           use_mock: shouldUseMock(),
           facilitator_id: currentAnnouncerPreset,
         }),
       });
+
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
 
       if (res.agenda_state) {
         applyAgendaState(res.agenda_state);
@@ -2673,11 +3000,22 @@ function bindEvents(): void {
       applyMeetingEditableState();
       openReportModal(res.markdown_report, res.next_actions, currentBoard);
 
-      await playFacilitatorVoice(res.spoken_closing, res.audio_url, () => {
-        localVoiceActionInFlight = false;
-      });
-      showToast("会議を締め、確定議事録を保存しました。", "success");
+      await playFacilitatorVoice(
+        res.spoken_closing,
+        res.audio_url,
+        () => {
+          if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+            localVoiceActionInFlight = false;
+          }
+        },
+        sessionToken,
+        targetMeetingId,
+      );
+      if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+        showToast("会議を締め、確定議事録を保存しました。", "success");
+      }
     } catch (err) {
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
       localVoiceActionInFlight = false;
       avatar.setState("idle");
       showToast((err as Error).message, "error");
@@ -2691,6 +3029,8 @@ function bindEvents(): void {
   $<HTMLFormElement>("addBoardForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+    const sessionToken = meetingSession.currentToken;
+    const targetMeetingId = currentMeetingId;
     const contentInput = $<HTMLInputElement>("manualContent");
     const submitBtn = $<HTMLButtonElement>("submitBoardItemBtn");
     const content = contentInput.value.trim();
@@ -2703,9 +3043,10 @@ function bindEvents(): void {
     submitBtn.disabled = true;
     try {
       const res = await apiJson<{ board: BoardMap }>(
-        `/api/meetings/${currentMeetingId}/board-items`,
+        `/api/meetings/${targetMeetingId}/board-items`,
         {
           method: "PATCH",
+          signal: meetingSession.currentSignal,
           body: JSON.stringify({
             item_id: editingBoardItemId,
             category: $<HTMLSelectElement>("manualCategory").value,
@@ -2714,6 +3055,7 @@ function bindEvents(): void {
           }),
         },
       );
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
       const wasEdit = Boolean(editingBoardItemId);
       editingBoardItemId = null;
       contentInput.value = "";
@@ -2722,6 +3064,7 @@ function bindEvents(): void {
       renderBoard(currentBoard);
       showToast(wasEdit ? "ボード項目を更新しました。" : "ボード項目を追加しました。", "success");
     } catch (err) {
+      if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
       showToast((err as Error).message, "error");
     } finally {
       submitBtn.disabled = false;

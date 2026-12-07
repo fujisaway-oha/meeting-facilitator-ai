@@ -359,18 +359,7 @@ def create_meeting(
     return get_meeting_detail(mid)
 
 
-def build_agenda_state(meeting_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
-    now_dt = _now_dt()
-    if conn is None:
-        with get_conn() as own_conn:
-            return build_agenda_state(meeting_id, conn=own_conn)
-
-    rows = conn.execute(
-        "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
-        (meeting_id,),
-    ).fetchall()
-    items = [_hydrate_agenda_row(r, now_dt) for r in rows]
-
+def _assemble_agenda_state(items: list[dict[str, Any]], now_dt: datetime) -> dict[str, Any]:
     current_item = next((it for it in items if it["status"] == "in_progress"), None)
     if current_item is not None:
         next_item = next(
@@ -401,6 +390,46 @@ def build_agenda_state(meeting_id: str, conn: sqlite3.Connection | None = None) 
         "has_started": any(it["status"] != "pending" for it in items),
         "all_done": len(items) > 0 and all(it["status"] in ("done", "skipped") for it in items),
     }
+
+
+def build_agenda_state(meeting_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    now_dt = _now_dt()
+    if conn is None:
+        with get_conn() as own_conn:
+            return build_agenda_state(meeting_id, conn=own_conn)
+
+    rows = conn.execute(
+        "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
+        (meeting_id,),
+    ).fetchall()
+    items = [_hydrate_agenda_row(r, now_dt) for r in rows]
+    return _assemble_agenda_state(items, now_dt)
+
+
+def preview_finalized_agenda_state(
+    meeting_id: str, now_dt: datetime | None = None
+) -> tuple[dict[str, Any], datetime]:
+    """DBを一切更新せずに、進行中議題を完了扱いとした場合のアジェンダ状態スナップショットを返す。"""
+    snapshot_dt = now_dt or _now_dt()
+    snapshot_iso = snapshot_dt.isoformat(timespec="seconds")
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM meeting_agenda_items WHERE meeting_id = ? ORDER BY order_index ASC",
+            (meeting_id,),
+        ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = _hydrate_agenda_row(row, snapshot_dt)
+        if item["status"] == "in_progress":
+            actual_seconds = item["actual_seconds"]
+            item["status"] = "done"
+            item["elapsed_seconds"] = actual_seconds
+            item["ended_at"] = snapshot_iso
+            item["paused_at"] = None
+            item["is_paused"] = False
+        items.append(item)
+    return _assemble_agenda_state(items, snapshot_dt), snapshot_dt
 
 
 def _finalize_item_row(
@@ -806,8 +835,12 @@ def finalize_active_agenda_items(meeting_id: str) -> dict[str, Any]:
         return build_agenda_state(meeting_id, conn=conn)
 
 
-def complete_meeting_summary(meeting_id: str, summary_markdown: str) -> None:
-    now_dt = _now_dt()
+def complete_meeting_summary(
+    meeting_id: str,
+    summary_markdown: str,
+    completed_at: datetime | None = None,
+) -> dict[str, Any]:
+    now_dt = completed_at or _now_dt()
     now = now_dt.isoformat(timespec="seconds")
     with get_conn() as conn:
         active_rows = conn.execute(
@@ -824,6 +857,7 @@ def complete_meeting_summary(meeting_id: str, summary_markdown: str) -> None:
             """,
             (summary_markdown, now, meeting_id),
         )
+        return build_agenda_state(meeting_id, conn=conn)
 
 
 def log_agent_run(
