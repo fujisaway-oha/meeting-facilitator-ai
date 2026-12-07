@@ -512,6 +512,7 @@ def _apply_scribe_delta(
                 remove_ids.add(bid)
 
     # move の適用（非ロックかつ最新発言が当該項目に関連し変更意図がある場合のみ）
+    mutated_ids: set[str] = set()
     raw_moves = parsed.get("move", [])
     if isinstance(raw_moves, list):
         for mv in raw_moves:
@@ -531,6 +532,7 @@ def _apply_scribe_delta(
                 new_content = str(mv.get("content", "")).strip()
                 if new_content:
                     target["content"] = new_content
+                mutated_ids.add(bid)
 
     # update の適用（非ロックかつ最新発言が当該項目に関連する場合のみ）
     raw_updates = parsed.get("update", [])
@@ -545,19 +547,32 @@ def _apply_scribe_delta(
                 continue
             if _is_utterance_related_to_item(latest_text, target["content"], prev_utterances):
                 target["content"] = new_content
+                mutated_ids.add(bid)
+
+    unmutated_norms_by_cat: dict[str, set[str]] = {c: set() for c in db.CATEGORIES}
+    for entry in entries:
+        if entry["bid"] in remove_ids or entry["bid"] in mutated_ids:
+            continue
+        unmutated_norms_by_cat[entry["category"]].add(_norm_board_text(entry["content"]))
 
     out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
+    seen_norms_by_cat: dict[str, set[str]] = {c: set() for c in db.CATEGORIES}
     existing_norms: set[str] = set()
     kept_entries: list[dict[str, Any]] = []
     for entry in entries:
-        if entry["bid"] in remove_ids:
+        bid = entry["bid"]
+        if bid in remove_ids:
             continue
+        cat = entry["category"]
         norm = _norm_board_text(entry["content"])
-        if norm in existing_norms:
+        if bid in mutated_ids and (
+            norm in seen_norms_by_cat[cat] or norm in unmutated_norms_by_cat[cat]
+        ):
             continue
+        seen_norms_by_cat[cat].add(norm)
         existing_norms.add(norm)
         kept_entries.append(entry)
-        out[entry["category"]].append(entry["content"])
+        out[cat].append(entry["content"])
 
     # add の適用（既存項目の重複・無関係な既存項目の言い換え複製を防止）
     raw_adds = parsed.get("add", [])
@@ -601,32 +616,33 @@ def _safe_merge_full_board_fallback(
     entries, _ = _flatten_board_with_ids(current_board)
     has_change_intent = _has_explicit_board_change_intent(latest_text)
 
-    parsed_cat_by_norm: dict[str, str] = {}
+    parsed_cats_by_norm: dict[str, set[str]] = {}
     for cat in db.CATEGORIES:
         val = parsed.get(cat, [])
         if isinstance(val, list):
             for x in val:
                 cleaned = str(x).strip()
                 if cleaned:
-                    parsed_cat_by_norm.setdefault(_norm_board_text(cleaned), cat)
+                    parsed_cats_by_norm.setdefault(_norm_board_text(cleaned), set()).add(cat)
 
     out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
     existing_norms: set[str] = set()
     for entry in entries:
         norm = _norm_board_text(entry["content"])
         target_cat = entry["category"]
-        proposed_cat = parsed_cat_by_norm.get(norm)
-        if (
-            not entry["is_locked"]
-            and proposed_cat in db.CATEGORIES
-            and proposed_cat != entry["category"]
-            and has_change_intent
-            and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
-        ):
-            target_cat = proposed_cat
-        if norm not in existing_norms:
-            existing_norms.add(norm)
-            out[target_cat].append(entry["content"])
+        proposed_cats = parsed_cats_by_norm.get(norm, set())
+        if target_cat not in proposed_cats and len(proposed_cats) == 1:
+            proposed_cat = next(iter(proposed_cats))
+            if (
+                not entry["is_locked"]
+                and proposed_cat in db.CATEGORIES
+                and proposed_cat != target_cat
+                and has_change_intent
+                and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
+            ):
+                target_cat = proposed_cat
+        existing_norms.add(norm)
+        out[target_cat].append(entry["content"])
 
     for cat in db.CATEGORIES:
         val = parsed.get(cat, [])

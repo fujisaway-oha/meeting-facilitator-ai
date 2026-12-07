@@ -573,6 +573,131 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
         self.assertEqual(board_added["requests"], ["字幕付きの紹介動画を入れたい"])
         self.assertEqual(board_added["decisions"], ["ターゲットは20代〜30代の女性向け"])
 
+    def test_cross_category_whitespace_variant_and_same_text_preserved_in_board_and_markdown(self) -> None:
+        tmpdir = tempfile.TemporaryDirectory()
+        orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(tmpdir.name)
+        try:
+            db.init_db()
+            project_id = db.list_projects()[0]["id"]
+            created = db.create_meeting(
+                project_id=project_id,
+                title="別カテゴリ同文言保持テスト",
+                agenda="1. 確認",
+                duration_minutes=30,
+                carry_over=False,
+            )
+            meeting_id = created["meeting"]["id"]
+
+            # 決定事項に未ロック「紹介 動画」、要望に未ロック「紹介動画」を配置
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="decisions",
+                content="紹介 動画",
+                is_locked=False,
+            )
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="requests",
+                content="紹介動画",
+                is_locked=False,
+            )
+            # さらに別カテゴリに完全同一文言（片方ロック・片方未ロック）があるケースも同時検証
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="decisions",
+                content="ロゴ案",
+                is_locked=True,
+            )
+            db.upsert_manual_board_item(
+                meeting_id=meeting_id,
+                category="waiting_materials",
+                content="ロゴ案",
+                is_locked=False,
+            )
+
+            utt = db.add_utterance(meeting_id, text="今日は天気が良くて暖かいですね", speaker="参加者")
+            detail = db.get_meeting_detail(meeting_id)
+
+            # 1) 書記モデルが差分形式の「変更なし」を返した場合
+            no_change_delta = {"add": [], "move": [], "update": [], "remove": []}
+            with mock.patch.object(
+                agents,
+                "_call_ollama_json_with_retry",
+                return_value=(no_change_delta, "llama3.1:latest"),
+            ):
+                new_plain = agents.run_scribe(
+                    meeting_id=meeting_id,
+                    agenda=detail["meeting"]["agenda"],
+                    utterances=detail["utterances"],
+                    current_board=detail["board"],
+                    use_mock=False,
+                    latest_utterance=utt,
+                )
+
+            self.assertEqual(new_plain["decisions"], ["紹介 動画", "ロゴ案"])
+            self.assertEqual(new_plain["requests"], ["紹介動画"])
+            self.assertEqual(new_plain["waiting_materials"], ["ロゴ案"])
+
+            synced_board = db.sync_board_from_scribe(meeting_id, new_plain)
+            self.assertEqual(
+                {it["content"] for it in synced_board["decisions"]},
+                {"紹介 動画", "ロゴ案"},
+            )
+            self.assertEqual([it["content"] for it in synced_board["requests"]], ["紹介動画"])
+            self.assertEqual([it["content"] for it in synced_board["waiting_materials"]], ["ロゴ案"])
+
+            # 2) 書記モデルが旧形式の「変更なし」を返した場合でも両方が残ること
+            detail2 = db.get_meeting_detail(meeting_id)
+            no_change_full = {
+                "decisions": ["紹介 動画", "ロゴ案"],
+                "requests": ["紹介動画"],
+                "waiting_materials": ["ロゴ案"],
+                "undecided": [],
+            }
+            with mock.patch.object(
+                agents,
+                "_call_ollama_json_with_retry",
+                return_value=(no_change_full, "llama3.1:latest"),
+            ):
+                new_plain_full = agents.run_scribe(
+                    meeting_id=meeting_id,
+                    agenda=detail2["meeting"]["agenda"],
+                    utterances=detail2["utterances"],
+                    current_board=detail2["board"],
+                    use_mock=False,
+                    latest_utterance=utt,
+                )
+            synced_board2 = db.sync_board_from_scribe(meeting_id, new_plain_full)
+            self.assertEqual(
+                {it["content"] for it in synced_board2["decisions"]},
+                {"紹介 動画", "ロゴ案"},
+            )
+            self.assertEqual([it["content"] for it in synced_board2["requests"]], ["紹介動画"])
+            self.assertEqual([it["content"] for it in synced_board2["waiting_materials"]], ["ロゴ案"])
+
+            # 保存済みMarkdown（complete_meeting_summary 後の summary_markdown）にも両方が残ること
+            detail_final = db.get_meeting_detail(meeting_id)
+            sum_res = agents.run_summarizer(
+                meeting_id=meeting_id,
+                title=detail_final["meeting"]["title"],
+                agenda=detail_final["meeting"]["agenda"],
+                utterances=detail_final["utterances"],
+                current_board=detail_final["board"],
+                use_mock=True,
+                agenda_state=detail_final["agenda_state"],
+            )
+            db.complete_meeting_summary(meeting_id, sum_res["markdown_report"])
+            saved_md = db.get_meeting_detail(meeting_id)["meeting"]["summary_markdown"]
+            decisions_section = saved_md.split("## 決定事項\n", 1)[1].split("\n\n## ", 1)[0]
+            self.assertIn("- 紹介 動画", decisions_section)
+            self.assertIn("- ロゴ案", decisions_section)
+            self.assertIn("## クライアント要望\n- 紹介動画", saved_md)
+            self.assertIn("## 素材待ち・支給予定（次回引き継ぎ対象）\n- ロゴ案", saved_md)
+        finally:
+            config.DATA_DIR = orig_data_dir
+            tmpdir.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

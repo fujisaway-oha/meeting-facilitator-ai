@@ -746,20 +746,26 @@ def sync_board_from_scribe(meeting_id: str, new_board: dict[str, list[str]]) -> 
     now = _now_iso()
     with get_conn() as conn:
         locked_rows = conn.execute(
-            "SELECT content FROM board_items WHERE meeting_id = ? AND is_locked = 1",
+            "SELECT category, content FROM board_items WHERE meeting_id = ? AND is_locked = 1",
             (meeting_id,),
         ).fetchall()
-        locked_contents = {r["content"].strip() for r in locked_rows}
+        locked_pairs = {(r["category"], r["content"].strip()) for r in locked_rows}
 
         carried_rows = conn.execute(
             """
-            SELECT content, carried_from_meeting_id
+            SELECT category, content, carried_from_meeting_id
             FROM board_items
             WHERE meeting_id = ? AND is_locked = 0 AND carried_from_meeting_id IS NOT NULL
             """,
             (meeting_id,),
         ).fetchall()
-        carried_map = {r["content"].strip(): r["carried_from_meeting_id"] for r in carried_rows}
+        carried_pair_map = {
+            (r["category"], r["content"].strip()): r["carried_from_meeting_id"]
+            for r in carried_rows
+        }
+        carried_content_map = {
+            r["content"].strip(): r["carried_from_meeting_id"] for r in carried_rows
+        }
 
         conn.execute(
             "DELETE FROM board_items WHERE meeting_id = ? AND is_locked = 0",
@@ -769,14 +775,15 @@ def sync_board_from_scribe(meeting_id: str, new_board: dict[str, list[str]]) -> 
         for cat in CATEGORIES:
             for item_text in new_board.get(cat, []):
                 cleaned = str(item_text).strip()
-                if not cleaned or cleaned in locked_contents:
+                if not cleaned or (cat, cleaned) in locked_pairs:
                     continue
+                carried_from = carried_pair_map.get((cat, cleaned)) or carried_content_map.get(cleaned)
                 conn.execute(
                     """
                     INSERT INTO board_items (id, meeting_id, category, content, is_locked, carried_from_meeting_id, updated_at)
                     VALUES (?, ?, ?, ?, 0, ?, ?)
                     """,
-                    (str(uuid.uuid4()), meeting_id, cat, cleaned, carried_map.get(cleaned), now),
+                    (str(uuid.uuid4()), meeting_id, cat, cleaned, carried_from, now),
                 )
 
     return get_meeting_detail(meeting_id)["board"]
