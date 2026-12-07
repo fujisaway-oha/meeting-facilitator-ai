@@ -474,6 +474,15 @@
       </div>
 
       <div class="form-group">
+        <label for="voiceSpeakerSelect">アバターの声（VOICEVOX）</label>
+        <div class="voice-select-row">
+          <select id="voiceSpeakerSelect" name="voice_speaker_id"></select>
+          <button id="previewVoiceBtn" type="button" class="btn-secondary-dark">🔊 試聴</button>
+        </div>
+        <span id="voiceSpeakerHint" class="field-hint">アバターごとに異なる声を選択・保存できます</span>
+      </div>
+
+      <div class="form-group">
         <label for="responseModeSelect">音声対話の応答モード</label>
         <select id="responseModeSelect" name="response_mode">
           <option value="name_only">名前を呼ばれた時のみ回答（通常会話は裏でボード記録）</option>

@@ -1872,6 +1872,22 @@ button:disabled {
   background: #eadbc9;
 }
 
+.voice-select-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.voice-select-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-select-row button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .btn-danger-outline {
   background: #fff5f5;
   border-color: rgba(220, 38, 38, 0.38);

@@ -124,6 +124,7 @@ class AgendaStartRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class AgendaAdvanceRequest(BaseModel):
@@ -132,6 +133,7 @@ class AgendaAdvanceRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class AgendaExtendRequest(BaseModel):
@@ -141,6 +143,7 @@ class AgendaExtendRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class AgendaAutoNotifyRequest(BaseModel):
@@ -149,6 +152,7 @@ class AgendaAutoNotifyRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class UtteranceRequest(BaseModel):
@@ -171,16 +175,34 @@ class FacilitateRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class SummarizeRequest(BaseModel):
     model: str | None = None
     use_mock: bool = False
     facilitator_id: str | None = None
+    speaker_id: int | None = None
 
 
 class GreetRequest(BaseModel):
     facilitator_id: str | None = None
+    speaker_id: int | None = None
+
+
+class VoicePreviewRequest(BaseModel):
+    facilitator_id: str | None = None
+    speaker_id: int | None = None
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
 
 
 # --- Auth Endpoints ---
@@ -242,6 +264,7 @@ def health() -> dict[str, Any]:
         "vrm_model_url": f"/models/{vrm_file.name}" if vrm_file else None,
         "models_config": config.load_models_config().get("agents", {}),
         "configured_models": configured_models,
+        "persona_voices": personas.list_persona_voice_presets(),
     }
 
 
@@ -339,6 +362,7 @@ async def _run_agenda_speech(
     model: str | None,
     use_mock: bool,
     facilitator_id: str | None = None,
+    speaker_id: int | None = None,
 ) -> dict[str, Any]:
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
     res = await asyncio.to_thread(
@@ -356,7 +380,13 @@ async def _run_agenda_speech(
         event_meta,
         facilitator_id,
     )
-    wav_name = await asyncio.to_thread(audio.synthesize_voicevox, res["spoken_message"])
+    resolved_speaker = personas.resolve_speaker_id(facilitator_id, speaker_id)
+    wav_name = await asyncio.to_thread(
+        audio.synthesize_voicevox,
+        res["spoken_message"],
+        None,
+        resolved_speaker,
+    )
     audio_url = f"/api/audio/{wav_name}" if wav_name else None
     speak_payload = {
         "spoken_message": res["spoken_message"],
@@ -376,8 +406,10 @@ async def _execute_summarize_flow(
     user_text: str | None = None,
     utterance: dict[str, Any] | None = None,
     facilitator_id: str | None = None,
+    speaker_id: int | None = None,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
+    resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
     preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
 
     sum_res = await asyncio.to_thread(
@@ -398,7 +430,12 @@ async def _execute_summarize_flow(
         completed_at=snapshot_dt,
     )
     audio.cleanup_audio_cache()
-    wav_name = await asyncio.to_thread(audio.synthesize_voicevox, sum_res["spoken_closing"])
+    wav_name = await asyncio.to_thread(
+        audio.synthesize_voicevox,
+        sum_res["spoken_closing"],
+        None,
+        resolved_speaker,
+    )
     audio_url = f"/api/audio/{wav_name}" if wav_name else None
 
     payload: dict[str, Any] = {
@@ -417,6 +454,7 @@ async def _execute_summarize_flow(
         "model": sum_res["model"],
         "facilitator_id": persona.id,
         "facilitator_name": persona.surname,
+        "speaker_id": resolved_speaker,
     }
     if user_text is not None:
         payload["transcribed_text"] = user_text
@@ -453,6 +491,7 @@ async def _execute_agenda_voice_command(
     user_text: str,
     utterance: dict[str, Any],
     facilitator_id: str | None = None,
+    speaker_id: int | None = None,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     if cmd == "start_agenda":
@@ -480,6 +519,7 @@ async def _execute_agenda_voice_command(
         model,
         use_mock,
         facilitator_id=persona.id,
+        speaker_id=speaker_id,
     )
     return {
         "skipped": False,
@@ -593,6 +633,7 @@ async def api_voice_chat(
     use_mock: bool = Form(False),
     facilitator_id: str = Form("hinata"),
     response_mode: str = Form("name_only"),
+    speaker_id: str = Form(""),
 ) -> dict[str, Any]:
     """マイク音声をWhisperで文字起こしし、呼びかけ時は音声返答、通常会話時は裏で議事ボード記録のみ行う。"""
     _ensure_meeting_active(meeting_id)
@@ -609,6 +650,7 @@ async def api_voice_chat(
         }
 
     persona = personas.get_persona(facilitator_id)
+    resolved_speaker = personas.resolve_speaker_id(persona.id, _parse_optional_int(speaker_id))
     resolved_mode = personas.normalize_response_mode(response_mode)
 
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
@@ -689,6 +731,7 @@ async def api_voice_chat(
                 user_text=user_text,
                 utterance=utterance,
                 facilitator_id=persona.id,
+                speaker_id=resolved_speaker,
             )
 
         # 声で「会議を始めて」「次の議題へ」「5分延長して」等のアジェンダ操作が指示された場合
@@ -708,6 +751,7 @@ async def api_voice_chat(
                 user_text=user_text,
                 utterance=utterance,
                 facilitator_id=persona.id,
+                speaker_id=resolved_speaker,
             )
 
         utterance = db.add_utterance(meeting_id, text=user_text, speaker="音声対話", source="stt")
@@ -739,6 +783,7 @@ async def api_voice_chat(
                     user_text=user_text,
                     utterance=utterance,
                     facilitator_id=persona.id,
+                    speaker_id=resolved_speaker,
                 )
             turn["action"] = "facilitate"
             if not str(turn.get("spoken_message", "")).strip():
@@ -759,6 +804,7 @@ async def api_voice_chat(
                 user_text=user_text,
                 utterance=utterance,
                 facilitator_id=persona.id,
+                speaker_id=resolved_speaker,
             )
 
         if turn.get("action") == "record_and_reply":
@@ -767,7 +813,12 @@ async def api_voice_chat(
         else:
             updated_board = detail["board"]
 
-        wav_name = await asyncio.to_thread(audio.synthesize_voicevox, turn["spoken_message"])
+        wav_name = await asyncio.to_thread(
+            audio.synthesize_voicevox,
+            turn["spoken_message"],
+            None,
+            resolved_speaker,
+        )
         audio_url = f"/api/audio/{wav_name}" if wav_name else None
         payload = {
             "skipped": False,
@@ -845,6 +896,7 @@ async def api_agenda_start(meeting_id: str, body: AgendaStartRequest) -> dict[st
             model=body.model,
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
+            speaker_id=body.speaker_id,
         )
         return {"agenda_state": state, **speech}
     except Exception as exc:
@@ -876,6 +928,7 @@ async def api_agenda_next(meeting_id: str, body: AgendaAdvanceRequest) -> dict[s
             model=body.model,
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
+            speaker_id=body.speaker_id,
         )
         return {"agenda_state": state, **speech}
     except Exception as exc:
@@ -920,6 +973,7 @@ async def api_agenda_extend(meeting_id: str, body: AgendaExtendRequest) -> dict[
             model=body.model,
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
+            speaker_id=body.speaker_id,
         )
         return {"agenda_state": state, **speech}
     except Exception as exc:
@@ -950,6 +1004,7 @@ async def api_agenda_auto_notify(meeting_id: str, body: AgendaAutoNotifyRequest)
             model=body.model,
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
+            speaker_id=body.speaker_id,
         )
         return {
             "triggered": True,
@@ -963,6 +1018,31 @@ async def api_agenda_auto_notify(meeting_id: str, body: AgendaAutoNotifyRequest)
 
 
 # --- Facilitator & Summarizer ---
+@app.post("/api/voice/preview", dependencies=[Depends(auth.require_auth)])
+async def api_voice_preview(body: VoicePreviewRequest) -> dict[str, Any]:
+    """設定画面での試聴用に、アバター別の選択ボイスで挨拶フレーズを合成して返す。"""
+    persona = personas.get_persona(body.facilitator_id)
+    resolved_speaker = personas.resolve_speaker_id(persona.id, body.speaker_id)
+    preview_text = (
+        f"こんにちは、進行を担当する{persona.surname}です。"
+        "この声で会議の進行と記録をサポートしますね。"
+    )
+    wav_name = await asyncio.to_thread(
+        audio.synthesize_voicevox,
+        preview_text,
+        f"preview_{persona.id}",
+        resolved_speaker,
+    )
+    audio_url = f"/api/audio/{wav_name}" if wav_name else None
+    return {
+        "spoken_message": preview_text,
+        "audio_url": audio_url,
+        "facilitator_id": persona.id,
+        "facilitator_name": persona.surname,
+        "speaker_id": resolved_speaker,
+    }
+
+
 @app.post("/api/meetings/{meeting_id}/greet", dependencies=[Depends(auth.require_auth)])
 async def api_greet(meeting_id: str, body: GreetRequest) -> dict[str, Any]:
     """会議ステージ起動時のファシリテーター自己紹介・挨拶音声を生成して返す。"""
@@ -972,6 +1052,7 @@ async def api_greet(meeting_id: str, body: GreetRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="会議が見つかりません。")
 
     persona = personas.get_persona(body.facilitator_id)
+    resolved_speaker = personas.resolve_speaker_id(persona.id, body.speaker_id)
     if detail["meeting"].get("status") == "completed":
         return {
             "skipped": True,
@@ -979,6 +1060,7 @@ async def api_greet(meeting_id: str, body: GreetRequest) -> dict[str, Any]:
             "audio_url": None,
             "facilitator_id": persona.id,
             "facilitator_name": persona.surname,
+            "speaker_id": resolved_speaker,
         }
 
     greeting_text = persona.build_greeting()
@@ -986,6 +1068,7 @@ async def api_greet(meeting_id: str, body: GreetRequest) -> dict[str, Any]:
         audio.synthesize_voicevox,
         greeting_text,
         f"greet_{persona.id}",
+        resolved_speaker,
     )
     audio_url = f"/api/audio/{wav_name}" if wav_name else None
     payload = {
@@ -994,6 +1077,7 @@ async def api_greet(meeting_id: str, body: GreetRequest) -> dict[str, Any]:
         "audio_url": audio_url,
         "facilitator_id": persona.id,
         "facilitator_name": persona.surname,
+        "speaker_id": resolved_speaker,
     }
     await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
     return payload
@@ -1028,7 +1112,13 @@ async def api_facilitate(meeting_id: str, body: FacilitateRequest) -> dict[str, 
             None,
             body.facilitator_id,
         )
-        wav_name = await asyncio.to_thread(audio.synthesize_voicevox, res["spoken_message"])
+        resolved_speaker = personas.resolve_speaker_id(body.facilitator_id, body.speaker_id)
+        wav_name = await asyncio.to_thread(
+            audio.synthesize_voicevox,
+            res["spoken_message"],
+            None,
+            resolved_speaker,
+        )
         audio_url = f"/api/audio/{wav_name}" if wav_name else None
         payload = {
             "spoken_message": res["spoken_message"],
@@ -1054,6 +1144,7 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, An
             model=body.model,
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
+            speaker_id=body.speaker_id,
         )
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})

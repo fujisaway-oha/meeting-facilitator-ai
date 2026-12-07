@@ -54,23 +54,7 @@ def check_voicevox() -> dict[str, Any]:
         return {"connected": False, "reason": str(exc)}
 
 
-def synthesize_voicevox(text: str, cache_key: str | None = None) -> str | None:
-    """VOICEVOX Engineで音声合成し、保存したWAVファイル名を返す（未接続時はNoneを返してブラウザ音声へフォールバック）。"""
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-
-    speaker = config.VOICEVOX_SPEAKER_ID
-    cache_dir = config.DATA_DIR / "audio_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    cached_filename: str | None = None
-    if cache_key:
-        digest = hashlib.sha256(f"{speaker}:{cache_key}:{cleaned}".encode("utf-8")).hexdigest()[:24]
-        cached_filename = f"cached_{digest}.wav"
-        if (cache_dir / cached_filename).is_file():
-            return cached_filename
-
+def _request_voicevox_wav(cleaned: str, speaker: int) -> bytes | None:
     query_params = urllib.parse.urlencode({"text": cleaned, "speaker": speaker})
     query_url = f"{config.VOICEVOX_BASE_URL}/audio_query?{query_params}"
     synth_url = f"{config.VOICEVOX_BASE_URL}/synthesis?speaker={speaker}"
@@ -87,13 +71,55 @@ def synthesize_voicevox(text: str, cache_key: str | None = None) -> str | None:
             method="POST",
         )
         with urllib.request.urlopen(s_req, timeout=30.0) as s_res:
-            wav_bytes = s_res.read()
-
-        filename = cached_filename or f"{uuid.uuid4().hex}.wav"
-        (cache_dir / filename).write_bytes(wav_bytes)
-        return filename
+            return s_res.read()
     except Exception:
         return None
+
+
+def synthesize_voicevox(
+    text: str,
+    cache_key: str | None = None,
+    speaker_id: int | None = None,
+) -> str | None:
+    """VOICEVOX Engineで音声合成し、保存したWAVファイル名を返す（未接続時はNoneを返してブラウザ音声へフォールバック）。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    speaker = int(speaker_id) if speaker_id is not None else config.VOICEVOX_SPEAKER_ID
+    cache_dir = config.DATA_DIR / "audio_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    cached_filename: str | None = None
+    if cache_key:
+        digest = hashlib.sha256(f"{speaker}:{cache_key}:{cleaned}".encode("utf-8")).hexdigest()[:24]
+        cached_filename = f"cached_{digest}.wav"
+        if (cache_dir / cached_filename).is_file():
+            return cached_filename
+
+    wav_bytes = _request_voicevox_wav(cleaned, speaker)
+    if wav_bytes is None and speaker != config.VOICEVOX_SPEAKER_ID:
+        fallback_speaker = config.VOICEVOX_SPEAKER_ID
+        logger.warning(
+            "VOICEVOX synthesis failed for speaker=%s; falling back to default speaker=%s",
+            speaker,
+            fallback_speaker,
+        )
+        if cache_key:
+            digest = hashlib.sha256(
+                f"{fallback_speaker}:{cache_key}:{cleaned}".encode("utf-8")
+            ).hexdigest()[:24]
+            cached_filename = f"cached_{digest}.wav"
+            if (cache_dir / cached_filename).is_file():
+                return cached_filename
+        wav_bytes = _request_voicevox_wav(cleaned, fallback_speaker)
+
+    if wav_bytes is None:
+        return None
+
+    filename = cached_filename or f"{uuid.uuid4().hex}.wav"
+    (cache_dir / filename).write_bytes(wav_bytes)
+    return filename
 
 
 def cleanup_audio_cache(max_age_seconds: int = 86400) -> int:
