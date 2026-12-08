@@ -16,6 +16,12 @@ import {
   type AnnouncerPresetId,
   type AvatarRenderMode,
 } from "./avatar/AvatarRenderer";
+import {
+  buildLobbyAgendaTemplate,
+  computeLobbyAgendaTotalSummary,
+  computeLobbyProjectFormHint,
+  resolveSelectedProjectId,
+} from "./lobby/lobbyFormState";
 import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
 
 const ECHO_TAIL_GUARD_MS = 300;
@@ -186,7 +192,7 @@ let autoFacilitateEnabled = true;
 const localSentAutoEvents = new Set<string>();
 let pendingAutoNotify: { itemId: string; eventType: "warning" | "overtime" } | null = null;
 let autoNotifyInFlight = false;
-let lobbyAgendaDraft: AgendaItemInput[] = createDefaultAgendaDraft();
+let lobbyAgendaDraft: AgendaItemInput[] = [];
 
 let currentSocket: WebSocket | null = null;
 let mediaRecorder: MediaRecorder | null = null;
@@ -231,14 +237,6 @@ interface ConfiguredModelsInfo {
   missing_models: string[];
 }
 let lastConfiguredModels: ConfiguredModelsInfo | null = null;
-
-function createDefaultAgendaDraft(): AgendaItemInput[] {
-  return [
-    { title: "前回課題・前提の確認", allocated_minutes: 10, goal: "持ち越し課題と本日のゴールを共有" },
-    { title: "デザイン・仕様案の確認", allocated_minutes: 25, goal: "修正方針と採用案を合意" },
-    { title: "素材支給・次回スケジュール確認", allocated_minutes: 10, goal: "担当と期限を確定" },
-  ];
-}
 
 function emptyBoard(): BoardMap {
   return {
@@ -1084,28 +1082,30 @@ function updateLobbyAgendaTotal(): void {
   const badge = document.getElementById("agendaTotalBadge");
   if (!badge) return;
   const targetMins = getSelectedDurationMinutes();
-  const totalMins = lobbyAgendaDraft.reduce(
-    (sum, item) => sum + (Number.isFinite(item.allocated_minutes) ? Math.max(0, item.allocated_minutes) : 0),
-    0,
-  );
-  const diff = totalMins - targetMins;
-  badge.classList.remove("is-match", "is-under", "is-over");
-  if (diff === 0) {
-    badge.classList.add("is-match");
-    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（一致）`;
-  } else if (diff < 0) {
-    badge.classList.add("is-under");
-    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（残り ${Math.abs(diff)}分）`;
-  } else {
-    badge.classList.add("is-over");
-    badge.textContent = `合計 ${totalMins}分 / 予定 ${targetMins}分（+${diff}分超過）`;
-  }
+  const summary = computeLobbyAgendaTotalSummary(lobbyAgendaDraft, targetMins);
+  badge.classList.remove("is-empty", "is-match", "is-under", "is-over");
+  badge.classList.add(`is-${summary.state}`);
+  badge.textContent = summary.label;
 }
 
 function renderLobbyAgendaBuilder(): void {
   const list = document.getElementById("lobbyAgendaList") as HTMLOListElement | null;
   if (!list) return;
   list.replaceChildren();
+
+  const distributeBtn = document.getElementById("agendaDistributeBtn") as HTMLButtonElement | null;
+  if (distributeBtn) {
+    distributeBtn.disabled = lobbyAgendaDraft.length === 0;
+  }
+
+  if (lobbyAgendaDraft.length === 0) {
+    const emptyLi = document.createElement("li");
+    emptyLi.className = "agenda-builder-empty";
+    emptyLi.textContent = "アジェンダ未登録（未入力のまま開始することもできます）";
+    list.appendChild(emptyLi);
+    updateLobbyAgendaTotal();
+    return;
+  }
 
   lobbyAgendaDraft.forEach((item, idx) => {
     const li = document.createElement("li");
@@ -1191,12 +1191,12 @@ function renderLobbyAgendaBuilder(): void {
     delBtn.type = "button";
     delBtn.className = "btn-item-action btn-item-delete";
     delBtn.textContent = "✕";
-    delBtn.disabled = lobbyAgendaDraft.length <= 1;
     delBtn.setAttribute("aria-label", `議題${idx + 1}を削除`);
     delBtn.addEventListener("click", () => {
-      if (lobbyAgendaDraft.length <= 1) return;
       lobbyAgendaDraft.splice(idx, 1);
       renderLobbyAgendaBuilder();
+      const projectSel = document.getElementById("lobbyProjectSelect") as HTMLSelectElement | null;
+      updateCarryOverHintForProject(projectSel?.value || "", false);
     });
 
     rowBtns.append(upBtn, downBtn, delBtn);
@@ -1235,54 +1235,53 @@ function distributeLobbyAgendaMinutes(): void {
 
 function applyLobbyAgendaTemplate(): void {
   const target = getSelectedDurationMinutes();
-  const presets: Record<number, number[]> = {
-    30: [5, 15, 5, 5],
-    45: [10, 20, 10, 5],
-    60: [10, 28, 14, 8],
-    90: [15, 45, 20, 10],
-  };
-  const mins = presets[target] || [
-    Math.max(5, Math.round(target * 0.2)),
-    Math.max(10, Math.round(target * 0.45)),
-    Math.max(5, Math.round(target * 0.22)),
-    Math.max(5, target - Math.round(target * 0.2) - Math.round(target * 0.45) - Math.round(target * 0.22)),
-  ];
-  lobbyAgendaDraft = [
-    { title: "前回持ち越し・課題の確認", allocated_minutes: mins[0], goal: "未決定事項と支給素材の状況確認" },
-    { title: "本題（構成・デザイン確認）", allocated_minutes: mins[1], goal: "主要仕様と方針の合意" },
-    { title: "素材・スケジュール調整", allocated_minutes: mins[2], goal: "支給期限と担当者の確定" },
-    { title: "まとめ・次回日程の確認", allocated_minutes: mins[3], goal: "ネクストアクションと次回予定の共有" },
-  ];
+  const projectSel = document.getElementById("lobbyProjectSelect") as HTMLSelectElement | null;
+  const projectId = projectSel?.value || "";
+  const hint = computeLobbyProjectFormHint(projectId, lobbyMeetings, []);
+  lobbyAgendaDraft = buildLobbyAgendaTemplate(target, hint.showCarryOver);
   renderLobbyAgendaBuilder();
+  updateCarryOverHintForProject(projectId, false);
 }
 
-function updateCarryOverHintForProject(projectId: string): void {
+function updateCarryOverHintForProject(
+  projectId: string,
+  resetCarryOverCheck: boolean = true,
+): void {
+  const callout = document.getElementById("lobbyCarryOverCallout") as HTMLElement | null;
+  const carryOverCheck = $<HTMLInputElement>("lobbyCarryOverCheck");
   const label = $<HTMLElement>("lobbyCarryOverLabel");
   const titleInput = $<HTMLInputElement>("lobbyMeetingTitle");
   const insertCarryBtn = document.getElementById("insertCarryOverAgendaBtn") as HTMLButtonElement | null;
-  const projectMeetings = lobbyMeetings.filter((m) => m.project_id === projectId);
-  const latest = projectMeetings[0];
-  if (latest && latest.board_counts) {
-    const mat = latest.board_counts.waiting_materials || 0;
-    const und = latest.board_counts.undecided || 0;
-    label.textContent = `前回会議の「素材待ち（${mat}件）」「未決定事項（${und}件）」を初期ボードへ自動引き継ぎする`;
-    if (insertCarryBtn) {
-      const hasCarryItems = mat + und > 0;
-      const alreadyExists = lobbyAgendaDraft.some((it) => it.title.includes("前回持ち越し"));
-      insertCarryBtn.hidden = !hasCarryItems || alreadyExists;
-      insertCarryBtn.textContent = `＋ 前回持ち越し確認(${mat + und}件)を先頭へ`;
-    }
-  } else {
-    label.textContent = "前回会議の「素材待ち」「未決定事項」を初期ボードへ自動引き継ぎする";
-    if (insertCarryBtn) {
-      insertCarryBtn.hidden = true;
-    }
+
+  const hint = computeLobbyProjectFormHint(projectId, lobbyMeetings, lobbyAgendaDraft);
+  titleInput.placeholder = hint.titlePlaceholder;
+  label.textContent = hint.carryOverLabel;
+
+  if (callout) {
+    callout.hidden = !hint.showCarryOver;
+  }
+  if (!hint.showCarryOver) {
+    carryOverCheck.checked = false;
+  } else if (resetCarryOverCheck) {
+    carryOverCheck.checked = hint.defaultCarryOverChecked;
   }
 
-  const nextNo = projectMeetings.length + 1;
-  if (!titleInput.dataset.userEdited) {
-    titleInput.value = `第${nextNo}回 デザイン・仕様確認打ち合わせ`;
+  if (insertCarryBtn) {
+    insertCarryBtn.hidden = !hint.showInsertCarryOverAgendaBtn;
+    insertCarryBtn.textContent = hint.insertCarryOverAgendaLabel;
   }
+}
+
+function resetLobbyCreateForm(): void {
+  const createProjectSel = $<HTMLSelectElement>("lobbyProjectSelect");
+  const titleInput = $<HTMLInputElement>("lobbyMeetingTitle");
+  const agendaMemoInput = $<HTMLTextAreaElement>("lobbyMeetingAgenda");
+  createProjectSel.value = "";
+  titleInput.value = "";
+  agendaMemoInput.value = "";
+  lobbyAgendaDraft = [];
+  renderLobbyAgendaBuilder();
+  updateCarryOverHintForProject("", true);
 }
 
 function formatDateTime(iso: string): string {
@@ -1426,6 +1425,11 @@ async function loadLobbyData(preferredProjectId?: string): Promise<void> {
   createProjectSel.replaceChildren();
   filterProjectSel.replaceChildren();
 
+  const placeholderOpt = document.createElement("option");
+  placeholderOpt.value = "";
+  placeholderOpt.textContent = "案件を選択してください";
+  createProjectSel.appendChild(placeholderOpt);
+
   const allOpt = document.createElement("option");
   allOpt.value = "";
   allOpt.textContent = "すべての案件";
@@ -1444,19 +1448,14 @@ async function loadLobbyData(preferredProjectId?: string): Promise<void> {
     filterProjectSel.appendChild(opt2);
   }
 
-  if (projects.some((p) => p.id === prevCreateVal)) {
-    createProjectSel.value = prevCreateVal;
-  } else if (projects.length > 0) {
-    createProjectSel.value = projects[0].id;
-  }
+  const projectIds = projects.map((p) => p.id);
+  createProjectSel.value = resolveSelectedProjectId(projectIds, prevCreateVal);
 
   if (projects.some((p) => p.id === prevFilterVal)) {
     filterProjectSel.value = prevFilterVal;
   }
 
-  if (createProjectSel.value) {
-    updateCarryOverHintForProject(createProjectSel.value);
-  }
+  updateCarryOverHintForProject(createProjectSel.value, true);
   renderLobbyMeetings();
 }
 
@@ -2107,7 +2106,7 @@ async function enterLobbyView(preferredProjectId?: string): Promise<void> {
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
   $<HTMLElement>("lobbyView").hidden = false;
-  renderLobbyAgendaBuilder();
+  resetLobbyCreateForm();
   await Promise.all([refreshHealth(), loadLobbyData(preferredProjectId)]);
 }
 
@@ -2692,12 +2691,9 @@ function bindEvents(): void {
   // SCR-02: 会議ロビーイベント
   const lobbyProjectSel = $<HTMLSelectElement>("lobbyProjectSelect");
   const lobbyTitleInput = $<HTMLInputElement>("lobbyMeetingTitle");
-  lobbyTitleInput.addEventListener("input", () => {
-    lobbyTitleInput.dataset.userEdited = "1";
-  });
 
   lobbyProjectSel.addEventListener("change", () => {
-    updateCarryOverHintForProject(lobbyProjectSel.value);
+    updateCarryOverHintForProject(lobbyProjectSel.value, true);
   });
 
   $<HTMLSelectElement>("lobbyFilterProjectSelect").addEventListener("change", renderLobbyMeetings);
@@ -2740,7 +2736,7 @@ function bindEvents(): void {
         goal: "素材待ち・未決定事項のステータスを確認する",
       });
       renderLobbyAgendaBuilder();
-      updateCarryOverHintForProject(lobbyProjectSel.value);
+      updateCarryOverHintForProject(lobbyProjectSel.value, false);
       showToast("前回持ち越し確認を先頭議題に追加しました。", "info");
     }
   });
@@ -2748,6 +2744,12 @@ function bindEvents(): void {
   $<HTMLFormElement>("lobbyCreateMeetingForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const startBtn = $<HTMLButtonElement>("lobbyStartMeetingBtn");
+    const projectId = lobbyProjectSel.value.trim();
+    if (!projectId) {
+      showToast("対象案件を選択してください。", "error");
+      lobbyProjectSel.focus();
+      return;
+    }
     const title = lobbyTitleInput.value.trim();
     if (!title) {
       showToast("会議タイトルを入力してください。", "error");
@@ -2786,19 +2788,21 @@ function bindEvents(): void {
 
     startBtn.disabled = true;
     try {
+      const carryOverCallout = document.getElementById("lobbyCarryOverCallout") as HTMLElement | null;
+      const shouldCarryOver =
+        Boolean(!carryOverCallout?.hidden) && $<HTMLInputElement>("lobbyCarryOverCheck").checked;
       const res = await apiJson<{ meeting: MeetingSummaryInfo }>("/api/meetings", {
         method: "POST",
         body: JSON.stringify({
-          project_id: lobbyProjectSel.value,
+          project_id: projectId,
           title,
           agenda: $<HTMLTextAreaElement>("lobbyMeetingAgenda").value.trim(),
           duration_minutes: durationMinutes,
-          carry_over: $<HTMLInputElement>("lobbyCarryOverCheck").checked,
+          carry_over: shouldCarryOver,
           agenda_items: validAgendaItems,
         }),
       });
-      delete lobbyTitleInput.dataset.userEdited;
-      lobbyAgendaDraft = createDefaultAgendaDraft();
+      resetLobbyCreateForm();
       await enterMeetingStage(res.meeting.id);
       showToast("会議室モニターを開始しました。", "success");
     } catch (err) {
@@ -2865,14 +2869,16 @@ function bindEvents(): void {
   $<HTMLButtonElement>("logoutBtn").addEventListener("click", handleLogout);
 
   // SCR-03: ロビー戻り導線
-  const goBackToLobby = () => {
+  const goBackToLobby = (preferredProjectId?: string) => {
     const settingsDrawer = $<HTMLDialogElement>("settingsDrawer");
     if (settingsDrawer.open) settingsDrawer.close();
-    enterLobbyView(currentProjectId);
+    enterLobbyView(preferredProjectId);
   };
-  $<HTMLButtonElement>("backToLobbyBtn").addEventListener("click", goBackToLobby);
-  $<HTMLButtonElement>("drawerBackToLobbyBtn").addEventListener("click", goBackToLobby);
-  $<HTMLButtonElement>("bannerCreateNextBtn").addEventListener("click", goBackToLobby);
+  $<HTMLButtonElement>("backToLobbyBtn").addEventListener("click", () => goBackToLobby());
+  $<HTMLButtonElement>("drawerBackToLobbyBtn").addEventListener("click", () => goBackToLobby());
+  $<HTMLButtonElement>("bannerCreateNextBtn").addEventListener("click", () =>
+    goBackToLobby(currentProjectId),
+  );
 
   $<HTMLButtonElement>("bannerViewReportBtn").addEventListener("click", () => {
     if (currentMeeting) {
