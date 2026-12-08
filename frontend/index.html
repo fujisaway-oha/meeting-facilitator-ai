@@ -72,7 +72,9 @@
           <div class="form-group">
             <label for="lobbyProjectSelect">対象案件（クライアント・プロジェクト）</label>
             <div class="project-select-row">
-              <select id="lobbyProjectSelect" name="project_id" required></select>
+              <select id="lobbyProjectSelect" name="project_id" required>
+                <option value="">案件を選択してください</option>
+              </select>
               <button id="openNewProjectBtn" type="button" class="btn-accent-purple">＋ 新規案件</button>
             </div>
           </div>
@@ -84,7 +86,7 @@
               name="title"
               type="text"
               required
-              value="第2回 デザイン・仕様確認打ち合わせ"
+              placeholder="例：キックオフ打ち合わせ"
             >
           </div>
 
@@ -143,7 +145,7 @@
           <fieldset class="agenda-builder">
             <legend>アジェンダ ＆ 時間配分（この順でアバターが自動進行します）</legend>
             <div class="agenda-builder-toolbar">
-              <span id="agendaTotalBadge" class="agenda-total-badge" role="status" aria-live="polite">合計 45分 / 予定 45分</span>
+              <span id="agendaTotalBadge" class="agenda-total-badge is-empty" role="status" aria-live="polite">議題未登録（予定 45分）</span>
               <div class="agenda-toolbar-actions">
                 <button id="agendaDistributeBtn" type="button" class="btn-mini-dark">⚖️ 均等配分</button>
                 <button id="agendaTemplateBtn" type="button" class="btn-mini-dark">📋 定番テンプレ</button>
@@ -168,8 +170,8 @@
             </div>
           </details>
 
-          <label class="carryover-callout" for="lobbyCarryOverCheck">
-            <input id="lobbyCarryOverCheck" name="carry_over" type="checkbox" checked>
+          <label id="lobbyCarryOverCallout" class="carryover-callout" for="lobbyCarryOverCheck" hidden>
+            <input id="lobbyCarryOverCheck" name="carry_over" type="checkbox">
             <span id="lobbyCarryOverLabel">前回会議の「素材待ち」「未決定事項」を初期ボードへ自動引き継ぎする</span>
           </label>
 
