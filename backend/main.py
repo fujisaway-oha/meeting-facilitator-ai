@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend import agents, audio, auth, config, db, personas
+from backend import agents, audio, auth, config, db, personas, scribe_queue
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ class ConnectionManager:
 
 
 ws_manager = ConnectionManager()
+scribe_coordinator = scribe_queue.MeetingScribeCoordinator(broadcast_fn=ws_manager.broadcast)
 
 
 @app.on_event("startup")
@@ -334,22 +335,51 @@ async def _process_utterance_and_scribe(
     await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
 
-    detail = db.get_meeting_detail(meeting_id)
-    new_plain_board = await asyncio.to_thread(
-        agents.run_scribe,
-        meeting_id,
-        detail["meeting"]["agenda"],
-        detail["utterances"],
-        detail["board"],
-        model,
-        use_mock,
-        detail["agenda_state"],
-        utterance,
-    )
-    updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
+    async with scribe_coordinator.get_lock(meeting_id):
+        detail = db.get_meeting_detail(meeting_id)
+        new_plain_board = await asyncio.to_thread(
+            agents.run_scribe,
+            meeting_id,
+            detail["meeting"]["agenda"],
+            detail["utterances"],
+            detail["board"],
+            model,
+            use_mock,
+            detail["agenda_state"],
+            utterance,
+        )
+        updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
     await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
     return {"utterance": utterance, "board": updated_board}
+
+
+async def _record_utterance_and_enqueue_scribe(
+    meeting_id: str,
+    text: str,
+    speaker: str,
+    source: str,
+    model: str | None,
+    use_mock: bool,
+) -> dict[str, Any]:
+    """発言の保存・即時配信のみ先行し、書記LLMによるボード更新はバックグラウンドへ委譲する。"""
+    utterance = db.add_utterance(meeting_id, text=text, speaker=speaker, source=source)
+    await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
+    await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+
+    detail = db.get_meeting_detail(meeting_id)
+    scribe_coordinator.enqueue(
+        meeting_id=meeting_id,
+        utterance=utterance,
+        model=model,
+        use_mock=use_mock,
+    )
+    return {
+        "utterance": utterance,
+        "board": detail["board"],
+        "agenda_state": detail["agenda_state"],
+        "scribe_pending": True,
+    }
 
 
 async def _run_agenda_speech(
@@ -410,6 +440,8 @@ async def _execute_summarize_flow(
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
+    await scribe_coordinator.wait_for_meeting(meeting_id)
+    detail = db.get_meeting_detail(meeting_id)
     preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
 
     sum_res = await asyncio.to_thread(
@@ -612,7 +644,7 @@ async def api_upload_audio(
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         return {"transcribed_text": "", "skipped": True}
 
-    result = await _process_utterance_and_scribe(
+    result = await _record_utterance_and_enqueue_scribe(
         meeting_id=meeting_id,
         text=text,
         speaker=speaker,
@@ -696,7 +728,7 @@ async def api_voice_chat(
             user_text, persona.id, resolved_mode
         )
         if not addressed:
-            scribe_res = await _process_utterance_and_scribe(
+            scribe_res = await _record_utterance_and_enqueue_scribe(
                 meeting_id=meeting_id,
                 text=user_text,
                 speaker="参加者",
@@ -708,12 +740,13 @@ async def api_voice_chat(
                 "skipped": False,
                 "replied": False,
                 "listen_only": True,
+                "scribe_pending": True,
                 "match_reason": match_reason,
                 "is_summary": False,
                 "transcribed_text": user_text,
                 "utterance": scribe_res["utterance"],
                 "board": scribe_res["board"],
-                "agenda_state": detail["agenda_state"],
+                "agenda_state": scribe_res["agenda_state"],
                 "facilitator_id": persona.id,
                 "facilitator_name": persona.surname,
             }
@@ -808,7 +841,8 @@ async def api_voice_chat(
             )
 
         if turn.get("action") == "record_and_reply":
-            updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
+            async with scribe_coordinator.get_lock(meeting_id):
+                updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
             await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
         else:
             updated_board = detail["board"]

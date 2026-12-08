@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import builtins
 import json
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from backend import agents, audio, config, db, personas
+from backend import agents, audio, config, db, personas, scribe_queue
 
 
 def _board_dict(
@@ -755,6 +757,208 @@ class TestPersonaVoicesAndSynthesis(unittest.TestCase):
         finally:
             config.DATA_DIR = orig_data_dir
             tmpdir.cleanup()
+
+
+class TestIssue17AsyncScribeCoordinator(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue17検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="非同期書記テスト会議",
+            agenda="アジェンダ",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        self.events: list[tuple[str, str, dict]] = []
+
+        async def _fake_broadcast(mid: str, event: str, payload: dict) -> None:
+            self.events.append((mid, event, payload))
+
+        self.coordinator = scribe_queue.MeetingScribeCoordinator(broadcast_fn=_fake_broadcast)
+
+    async def asyncTearDown(self) -> None:
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_enqueue_returns_immediately_and_updates_board_in_background(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "decisions": ["非同期で記録した決定事項"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u = db.add_utterance(self.meeting_id, "決定事項です", "参加者", "stt")
+        with mock.patch.object(agents, "run_scribe", side_effect=_slow_scribe):
+            task = self.coordinator.enqueue(
+                meeting_id=self.meeting_id,
+                utterance=u,
+                model=None,
+                use_mock=False,
+            )
+            self.assertFalse(task.done())
+            self.assertEqual(self.coordinator.pending_count(self.meeting_id), 1)
+
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            # 書記完了前はボードに未反映
+            before_board = db.get_meeting_detail(self.meeting_id)["board"]
+            self.assertEqual(before_board["decisions"], [])
+
+            release.set()
+            done_ok = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+
+        self.assertTrue(done_ok)
+        self.assertEqual(self.coordinator.pending_count(self.meeting_id), 0)
+        after_board = db.get_meeting_detail(self.meeting_id)["board"]
+        self.assertEqual([it["content"] for it in after_board["decisions"]], ["非同期で記録した決定事項"])
+        event_names = [ev[1] for ev in self.events]
+        self.assertEqual(event_names, ["board.updated"])
+
+    async def test_concurrent_utterances_serialize_scribe_per_meeting(self) -> None:
+        concurrency_lock = threading.Lock()
+        active_count = 0
+        max_active = 0
+        call_texts: list[str] = []
+
+        def _serialized_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            nonlocal active_count, max_active
+            with concurrency_lock:
+                active_count += 1
+                max_active = max(max_active, active_count)
+            try:
+                threading.Event().wait(0.03)
+                latest_text = str((latest_utterance or {}).get("text", ""))
+                call_texts.append(latest_text)
+                existing = [item["content"] for item in current_board.get("decisions", [])]
+                return {
+                    "decisions": existing + [f"記録:{latest_text}"],
+                    "requests": [],
+                    "waiting_materials": [],
+                    "undecided": [],
+                }
+            finally:
+                with concurrency_lock:
+                    active_count -= 1
+
+        u1 = db.add_utterance(self.meeting_id, "発言1", "参加者", "stt")
+        u2 = db.add_utterance(self.meeting_id, "発言2", "参加者", "stt")
+
+        with mock.patch.object(agents, "run_scribe", side_effect=_serialized_scribe):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u1, model=None, use_mock=False)
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u2, model=None, use_mock=False)
+            done_ok = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=3.0)
+
+        self.assertTrue(done_ok)
+        self.assertEqual(max_active, 1)
+        self.assertEqual(call_texts, ["発言1", "発言2"])
+        final_board = db.get_meeting_detail(self.meeting_id)["board"]
+        self.assertEqual(
+            [it["content"] for it in final_board["decisions"]],
+            ["記録:発言1", "記録:発言2"],
+        )
+
+    async def test_completed_meeting_blocks_delayed_scribe_write(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _delayed_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "decisions": ["完了後に遅れて届いた項目"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u = db.add_utterance(self.meeting_id, "終了前の発言", "参加者", "stt")
+        with mock.patch.object(agents, "run_scribe", side_effect=_delayed_scribe):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u, model=None, use_mock=False)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            db.complete_meeting_summary(self.meeting_id, "# 確定議事録")
+            release.set()
+            done_ok = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+
+        self.assertTrue(done_ok)
+        final_board = db.get_meeting_detail(self.meeting_id)["board"]
+        self.assertEqual(final_board["decisions"], [])
+        self.assertEqual(self.events, [])
+
+    async def test_wait_for_meeting_flushes_pending_scribe_before_summarize(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _scribe_with_delay(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            started.set()
+            release.wait(timeout=2.0)
+            return {
+                "decisions": ["締め直前に反映される決定事項"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u = db.add_utterance(self.meeting_id, "最後の決定", "参加者", "stt")
+        with mock.patch.object(agents, "run_scribe", side_effect=_scribe_with_delay):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u, model=None, use_mock=False)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            timer = threading.Timer(0.03, release.set)
+            timer.start()
+            try:
+                done_ok = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+            finally:
+                timer.cancel()
+
+        self.assertTrue(done_ok)
+        detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(
+            [it["content"] for it in detail["board"]["decisions"]],
+            ["締め直前に反映される決定事項"],
+        )
+
+    async def test_scribe_error_is_isolated_and_does_not_block_subsequent_utterances(self) -> None:
+        def _flaky_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            latest_text = str((latest_utterance or {}).get("text", ""))
+            if latest_text == "失敗する発言":
+                raise RuntimeError("ollama timeout")
+            return {
+                "decisions": ["正常に回復した決定事項"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u1 = db.add_utterance(self.meeting_id, "失敗する発言", "参加者", "stt")
+        u2 = db.add_utterance(self.meeting_id, "成功する発言", "参加者", "stt")
+
+        with mock.patch.object(agents, "run_scribe", side_effect=_flaky_scribe):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u1, model=None, use_mock=False)
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u2, model=None, use_mock=False)
+            done_ok = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+
+        self.assertTrue(done_ok)
+        final_board = db.get_meeting_detail(self.meeting_id)["board"]
+        self.assertEqual([it["content"] for it in final_board["decisions"]], ["正常に回復した決定事項"])
+        self.assertEqual([ev[1] for ev in self.events], ["scribe.error", "board.updated"])
+        self.assertIn("ollama timeout", self.events[0][2]["message"])
 
 
 if __name__ == "__main__":
