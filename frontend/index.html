@@ -317,26 +317,23 @@
       <section class="ai-subtitle-glass" aria-label="AI発話字幕" aria-live="polite">
         <p id="userHeardText" class="heard-line" hidden></p>
         <p id="subtitleText" class="ai-subtitle-line" hidden></p>
-        <p id="voiceTalkHint" class="hud-sub-hint">下の「声でAIと話す」から話しかけると、声で返事します（話し終えると自動送信）</p>
+        <p id="voiceTalkHint" class="hud-sub-hint">下の「会議の聴取を開始」をONにすると、通常会話は自動で議事ボードへ記録し、「日向さん、〜」と呼びかけると音声回答します</p>
       </section>
 
       <nav class="hud-dock" aria-label="会議コントロールバー">
         <div class="dock-group">
-          <button id="voiceTalkBtn" type="button" class="dock-btn dock-btn-talk">
-            🎙️ 声でAIと話す
+          <button id="voiceTalkBtn" type="button" class="dock-btn dock-btn-talk" aria-pressed="false">
+            🎙️ 会議の聴取を開始
           </button>
           <label class="dock-toggle-pill" for="continuousTalkCheck">
-            <input id="continuousTalkCheck" name="continuous_talk" type="checkbox">
-            <span>連続会話</span>
+            <input id="continuousTalkCheck" name="continuous_talk" type="checkbox" checked>
+            <span>連続聴取</span>
           </label>
         </div>
 
         <span class="dock-divider" aria-hidden="true"></span>
 
         <div class="dock-group">
-          <button id="recordBtn" type="button" class="dock-btn dock-btn-record">
-            🎤 発言のみ記録
-          </button>
           <button id="timeCheckBtn" type="button" class="dock-btn">
             ⏰ 残り時間声かけ
           </button>

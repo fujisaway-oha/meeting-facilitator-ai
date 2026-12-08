@@ -1767,8 +1767,7 @@ button:disabled {
   background: var(--talk-green-hover);
 }
 
-.dock-btn-talk.listening,
-.dock-btn-record.recording {
+.dock-btn-talk.listening {
   background: var(--danger);
   border-color: transparent;
   color: #ffffff;

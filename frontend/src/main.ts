@@ -23,6 +23,12 @@ import {
   resolveSelectedProjectId,
 } from "./lobby/lobbyFormState";
 import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
+import {
+  buildVoiceIdleHint,
+  buildVoiceListeningHint,
+  getMicButtonPresentation,
+  type MicControlPhase,
+} from "./voice/micControlState";
 
 const ECHO_TAIL_GUARD_MS = 300;
 const RECENT_HUD_COUNT = 4;
@@ -195,8 +201,6 @@ let autoNotifyInFlight = false;
 let lobbyAgendaDraft: AgendaItemInput[] = [];
 
 let currentSocket: WebSocket | null = null;
-let mediaRecorder: MediaRecorder | null = null;
-let recordedChunks: BlobPart[] = [];
 let voiceTalkRecorder: MediaRecorder | null = null;
 let whisperWarnedKey = "";
 let missingOllamaModelsWarnedKey = "";
@@ -253,10 +257,19 @@ function getCurrentAnnouncerInfo() {
 
 function buildDefaultVoiceHint(): string {
   const announcer = getCurrentAnnouncerInfo();
-  if (currentResponseMode === "always") {
-    return "下の「声でAIと話す」から話しかけると、声で返事します（話し終えると自動送信）";
-  }
-  return `通常会話は裏で議事ボードへ記録し、「${announcer.surname}さん、〜」と呼びかけると論点整理して音声回答します`;
+  const continuousCheck = document.getElementById("continuousTalkCheck") as HTMLInputElement | null;
+  const continuous = continuousCheck ? continuousCheck.checked : true;
+  return buildVoiceIdleHint(announcer.surname, currentResponseMode, continuous);
+}
+
+function applyMicButtonPhase(phase: MicControlPhase): void {
+  const voiceTalkBtn = document.getElementById("voiceTalkBtn") as HTMLButtonElement | null;
+  if (!voiceTalkBtn) return;
+  const pres = getMicButtonPresentation(phase);
+  voiceTalkBtn.textContent = pres.label;
+  voiceTalkBtn.classList.toggle("listening", pres.isListening);
+  voiceTalkBtn.disabled = pres.disabled;
+  voiceTalkBtn.setAttribute("aria-pressed", pres.ariaPressed);
 }
 
 function updateResponseModeHint(): void {
@@ -390,22 +403,15 @@ function installDialogLightDismissFallback(): void {
 
 function setEchoGate(active: boolean): void {
   echoGateActive = active;
-  const recordBtn = $<HTMLButtonElement>("recordBtn");
-  const voiceTalkBtn = $<HTMLButtonElement>("voiceTalkBtn");
   const completed = isCurrentMeetingCompleted();
 
   if (active) {
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      mediaRecorder.stop();
-    }
     if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
       voiceTalkRecorder.stop();
     }
-    recordBtn.disabled = true;
-    voiceTalkBtn.disabled = true;
+    applyMicButtonPhase("speaking");
   } else {
-    recordBtn.disabled = completed;
-    voiceTalkBtn.disabled = completed;
+    applyMicButtonPhase(completed ? "completed" : "idle");
   }
 }
 
@@ -416,7 +422,6 @@ function applyMeetingEditableState(): void {
   const lockControls: string[] = [
     "voiceTalkBtn",
     "continuousTalkCheck",
-    "recordBtn",
     "timeCheckBtn",
     "summarizeBtn",
     "openAddBoardItemBtn",
@@ -432,12 +437,19 @@ function applyMeetingEditableState(): void {
   for (const id of lockControls) {
     const el = document.getElementById(id) as HTMLButtonElement | HTMLInputElement | null;
     if (el) {
-      el.disabled = completed || (echoGateActive && (id === "recordBtn" || id === "voiceTalkBtn"));
+      el.disabled = completed || (echoGateActive && id === "voiceTalkBtn");
     }
   }
 
   if (completed) {
     $<HTMLInputElement>("continuousTalkCheck").checked = false;
+    applyMicButtonPhase("completed");
+  } else if (echoGateActive) {
+    applyMicButtonPhase("speaking");
+  } else if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
+    applyMicButtonPhase("listening");
+  } else {
+    applyMicButtonPhase("idle");
   }
 
   updateHintVisibility("idle");
@@ -903,6 +915,12 @@ function connectMeetingSocket(meetingId: string, sessionToken: number): void {
           currentMeeting.summary_markdown = msg.data.summary_markdown;
         }
         applyMeetingEditableState();
+      } else if (msg.event === "scribe.error" && msg.data?.message) {
+        showToast(
+          `書記処理エラー（文字起こしは記録済み）: ${String(msg.data.message)}`,
+          "error",
+          6000,
+        );
       }
     } catch {
       // ignore malformed frames
@@ -1494,7 +1512,6 @@ function isBusyForAutoSpeak(): boolean {
     echoGateActive ||
     localVoiceActionInFlight ||
     autoNotifyInFlight ||
-    (mediaRecorder !== null && mediaRecorder.state === "recording") ||
     (voiceTalkRecorder !== null && voiceTalkRecorder.state === "recording")
   );
 }
@@ -1993,21 +2010,10 @@ function tickAgendaTimer(): void {
 }
 
 function resetRecordingButtonsUi(): void {
-  const recordBtn = document.getElementById("recordBtn") as HTMLButtonElement | null;
-  if (recordBtn) {
-    recordBtn.classList.remove("recording");
-    recordBtn.textContent = "🎤 発言のみ記録";
-    recordBtn.disabled = false;
-  }
-  const voiceTalkBtn = document.getElementById("voiceTalkBtn") as HTMLButtonElement | null;
-  if (voiceTalkBtn) {
-    voiceTalkBtn.classList.remove("listening");
-    voiceTalkBtn.textContent = "🎙️ 声でAIと話す";
-    voiceTalkBtn.disabled = false;
-  }
+  applyMicButtonPhase("idle");
   const continuousCheck = document.getElementById("continuousTalkCheck") as HTMLInputElement | null;
   if (continuousCheck) {
-    continuousCheck.checked = false;
+    continuousCheck.checked = true;
   }
 }
 
@@ -2058,14 +2064,6 @@ function stopActiveAudioAndSockets(): void {
   pendingAutoNotify = null;
   autoNotifyInFlight = false;
   localSentAutoEvents.clear();
-  if (mediaRecorder && mediaRecorder.state === "recording") {
-    try {
-      mediaRecorder.stop();
-    } catch {
-      // ignore stop errors on teardown
-    }
-  }
-  mediaRecorder = null;
   if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
     try {
       voiceTalkRecorder.stop();
@@ -2214,145 +2212,9 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
   $<HTMLParagraphElement>("voiceTalkHint").textContent = buildDefaultVoiceHint();
 }
 
-async function toggleRecording(): Promise<void> {
-  if (echoGateActive || isCurrentMeetingCompleted() || !currentMeetingId) return;
-  const recordBtn = $<HTMLButtonElement>("recordBtn");
-  const hint = $<HTMLParagraphElement>("voiceTalkHint");
-
-  if (mediaRecorder && mediaRecorder.state === "recording") {
-    mediaRecorder.stop();
-    return;
-  }
-
-  const sessionToken = meetingSession.currentToken;
-  const targetMeetingId = currentMeetingId;
-  const signal = meetingSession.currentSignal;
-
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) {
-      stream.getTracks().forEach((t) => t.stop());
-      return;
-    }
-
-    recordedChunks = [];
-    const rec = new MediaRecorder(stream);
-    mediaRecorder = rec;
-    let cancelled = false;
-    const unregisterCancel = meetingSession.registerCancelable(() => {
-      cancelled = true;
-      stream.getTracks().forEach((t) => t.stop());
-      if (rec.state === "recording") {
-        try {
-          rec.stop();
-        } catch {
-          // ignore stop error during teardown
-        }
-      }
-      if (mediaRecorder === rec) {
-        mediaRecorder = null;
-      }
-    });
-
-    rec.ondataavailable = (e) => {
-      if (!cancelled && e.data.size > 0) recordedChunks.push(e.data);
-    };
-
-    rec.onstop = async () => {
-      unregisterCancel();
-      stream.getTracks().forEach((t) => t.stop());
-      if (mediaRecorder === rec) {
-        mediaRecorder = null;
-      }
-      if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
-        return;
-      }
-
-      recordBtn.classList.remove("recording");
-      recordBtn.textContent = "🎤 発言のみ記録";
-      hint.hidden = false;
-      hint.textContent = "Whisperで文字起こし ＆ ボード整理中...";
-      avatar.setState("thinking");
-
-      const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
-      if (blob.size === 0) {
-        const retryMsg = "音声をうまく聞き取れませんでした。マイク入力を確認のうえ、もう一度はっきり話し直してください。";
-        hint.hidden = false;
-        hint.textContent = retryMsg;
-        showToast(retryMsg, "info", 6000);
-        avatar.setState("idle");
-        return;
-      }
-      const fd = new FormData();
-      fd.append("file", blob, "utterance.webm");
-      fd.append("speaker", "参加者");
-      fd.append("model", $<HTMLInputElement>("modelInput").value.trim());
-      fd.append("use_mock", String(shouldUseMock()));
-      fd.append("facilitator_id", currentAnnouncerPreset);
-
-      try {
-        const res = await apiJson<{
-          skipped?: boolean;
-          retry_message?: string;
-          transcribed_text: string;
-          utterance?: Utterance;
-          board?: BoardMap;
-        }>(`/api/meetings/${targetMeetingId}/audio`, { method: "POST", body: fd, signal });
-
-        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId)) {
-          return;
-        }
-
-        if (!res.skipped) {
-          if (res.utterance) appendUtteranceLocal(res.utterance);
-          if (res.board) {
-            currentBoard = res.board;
-            renderBoard(currentBoard);
-          }
-        }
-        if (res.retry_message) {
-          hint.hidden = false;
-          hint.textContent = res.retry_message;
-          showToast(res.retry_message, "info", 6000);
-        } else {
-          hint.textContent = res.transcribed_text
-            ? `記録完了: 「${res.transcribed_text}」`
-            : "無音のためスキップしました";
-        }
-      } catch (err) {
-        if (cancelled || !meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) {
-          return;
-        }
-        const errMsg = err instanceof Error ? err.message : String(err);
-        showToast(errMsg, "error", 10000);
-        hint.hidden = false;
-        hint.textContent = errMsg;
-      } finally {
-        if (!cancelled && meetingSession.isCurrent(sessionToken, targetMeetingId)) {
-          avatar.setState("idle");
-        }
-      }
-    };
-
-    rec.start();
-    avatar.setState("listening");
-    recordBtn.classList.add("recording");
-    recordBtn.textContent = "⏹ 記録停止して送信";
-    hint.hidden = false;
-    hint.textContent = "🔴 会議発言を録音中... もう一度「記録停止」を押すと議事ボードへ反映します";
-  } catch {
-    if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
-      showToast("マイクへのアクセスを許可してください。", "error");
-    }
-  }
-}
-
 async function startOrStopVoiceConversation(): Promise<void> {
   if (echoGateActive || isCurrentMeetingCompleted() || !currentMeetingId) return;
 
-  const btn = $<HTMLButtonElement>("voiceTalkBtn");
   const hint = $<HTMLParagraphElement>("voiceTalkHint");
   const heardLine = $<HTMLParagraphElement>("userHeardText");
 
@@ -2476,8 +2338,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
         return;
       }
 
-      btn.classList.remove("listening");
-      btn.textContent = "🎙️ 声でAIと話す";
+      applyMicButtonPhase(isCurrentMeetingCompleted() ? "completed" : "idle");
 
       if (timedOutSilence || chunks.length === 0) {
         avatar.setState("idle");
@@ -2487,19 +2348,19 @@ async function startOrStopVoiceConversation(): Promise<void> {
           return;
         }
         hint.hidden = false;
-        hint.textContent = "音声が検出されませんでした。「声でAIと話す」を押して話しかけてください。";
+        hint.textContent = "音声が検出されませんでした。「会議の聴取を開始」を押して話しかけてください。";
         return;
       }
 
       hasStartedDialogue = true;
       localVoiceActionInFlight = true;
       avatar.setState("thinking");
-      btn.disabled = true;
+      applyMicButtonPhase("processing");
       hint.hidden = false;
       hint.textContent =
         currentResponseMode === "always"
           ? "🧠 Whisperで音声認識 ＆ AI返答を作成中..."
-          : "🎧 Whisperで音声認識中...（通常会話はボード記録／名前呼び時は回答）";
+          : "🎧 Whisperで音声認識中...（通常会話は記録／名前呼び時は回答）";
 
       const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
       const fd = new FormData();
@@ -2520,6 +2381,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           retry_message?: string;
           replied?: boolean;
           listen_only?: boolean;
+          scribe_pending?: boolean;
           is_summary?: boolean;
           transcribed_text: string;
           utterance?: Utterance;
@@ -2541,7 +2403,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           return;
         }
 
-        btn.disabled = isCurrentMeetingCompleted();
+        applyMicButtonPhase(isCurrentMeetingCompleted() ? "completed" : "idle");
 
         if (res.skipped || !res.transcribed_text) {
           localVoiceActionInFlight = false;
@@ -2585,7 +2447,9 @@ async function startOrStopVoiceConversation(): Promise<void> {
           avatar.setState("idle");
           const surname = res.facilitator_name || getCurrentAnnouncerInfo().surname;
           hint.hidden = false;
-          hint.textContent = `📝 議事ボードへ記録しました（「${surname}さん」と呼びかけると音声で回答します）`;
+          hint.textContent = res.scribe_pending
+            ? `📝 文字起こしを記録しました（裏で議事ボードを整理中／「${surname}さん」と呼びかけると音声で回答します）`
+            : `📝 議事ボードへ記録しました（「${surname}さん」と呼びかけると音声で回答します）`;
           if ($<HTMLInputElement>("continuousTalkCheck").checked && !isCurrentMeetingCompleted()) {
             scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 150);
           }
@@ -2622,7 +2486,7 @@ async function startOrStopVoiceConversation(): Promise<void> {
           return;
         }
         localVoiceActionInFlight = false;
-        btn.disabled = isCurrentMeetingCompleted();
+        applyMicButtonPhase(isCurrentMeetingCompleted() ? "completed" : "idle");
         avatar.setState("idle");
         const errMsg = err instanceof Error ? err.message : String(err);
         hint.hidden = false;
@@ -2633,16 +2497,13 @@ async function startOrStopVoiceConversation(): Promise<void> {
 
     rec.start();
     avatar.setState("listening");
-    btn.classList.add("listening");
-    btn.textContent = "⏹ 聞き取り中（クリックで即送信）";
+    applyMicButtonPhase("listening");
     hint.hidden = false;
     const activeSurname = getCurrentAnnouncerInfo().surname;
-    hint.textContent =
-      currentResponseMode === "always"
-        ? "🎤 話しかけてください（例：「こんにちは」「未決定事項を教えて」「会議を締めてください」）"
-        : `🎤 聞き取り中（通常会話はボードへ自動記録／「${activeSurname}さん、論点整理して」と呼ぶと回答）`;
+    hint.textContent = buildVoiceListeningHint(activeSurname, currentResponseMode);
   } catch {
     if (meetingSession.isCurrent(sessionToken, targetMeetingId)) {
+      applyMicButtonPhase(isCurrentMeetingCompleted() ? "completed" : "idle");
       showToast("マイクの使用をブラウザで「許可」してください。", "error");
     }
   }
@@ -3111,9 +2972,16 @@ function bindEvents(): void {
     btn.textContent = soundEnabled ? "🔊 音声読み上げ ON" : "🔇 音声読み上げ OFF";
   });
 
-  $<HTMLButtonElement>("recordBtn").addEventListener("click", toggleRecording);
   $<HTMLButtonElement>("voiceTalkBtn").addEventListener("click", () => {
     startOrStopVoiceConversation();
+  });
+  $<HTMLInputElement>("continuousTalkCheck").addEventListener("change", () => {
+    if (!hasStartedDialogue && !isCurrentMeetingCompleted()) {
+      const hint = document.getElementById("voiceTalkHint");
+      if (hint) {
+        hint.textContent = buildDefaultVoiceHint();
+      }
+    }
   });
 
   const triggerFacilitate = async (question: string) => {
