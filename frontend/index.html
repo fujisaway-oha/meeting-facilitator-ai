@@ -182,18 +182,16 @@
         </form>
       </section>
 
-      <!-- 右ペイン：会議一覧（途中から再開 ／ 過去の確定議事録） -->
+      <!-- 右ペイン：過去の確定議事録一覧 -->
       <section class="lobby-pane lobby-list-pane" aria-labelledby="lobbyListHeading">
         <div class="lobby-pane-header">
-          <h2 id="lobbyListHeading">📂 会議一覧（途中から再開 ／ 過去の確定議事録）</h2>
-          <p class="lobby-pane-lead">進行中の会議を再開するか、完了済み会議の確定議事録を閲覧できます</p>
+          <h2 id="lobbyListHeading">📂 過去の確定議事録</h2>
+          <p class="lobby-pane-lead">「会議を締める」で確定・保存された会議の議事録を閲覧できます</p>
         </div>
 
-        <search class="lobby-filter-bar" aria-label="会議一覧の絞り込み">
-          <div class="filter-tabs" role="group" aria-label="ステータス絞り込み">
-            <button id="filterAllBtn" type="button" class="filter-tab-btn" data-status="all" aria-pressed="true">すべて (0)</button>
-            <button id="filterActiveBtn" type="button" class="filter-tab-btn" data-status="active" aria-pressed="false">🟢 進行中 (0)</button>
-            <button id="filterCompletedBtn" type="button" class="filter-tab-btn" data-status="completed" aria-pressed="false">⚪ 完了済み (0)</button>
+        <search class="lobby-filter-bar" aria-label="確定議事録の絞り込み">
+          <div class="filter-tabs" role="status" aria-live="polite">
+            <span id="lobbyCompletedCountBadge" class="hud-chip">確定済み 0件</span>
           </div>
           <label for="lobbyFilterProjectSelect" class="visually-hidden">案件で絞り込み</label>
           <select id="lobbyFilterProjectSelect" name="filter_project" class="lobby-filter-select">
@@ -218,7 +216,7 @@
           <button id="backToLobbyBtn" type="button" class="hud-back-btn">← ロビー</button>
           <span id="projectLabel" class="hud-chip chip-brand">案件</span>
           <h2 id="meetingTitleHeading" class="hud-meeting-title">会議タイトル</h2>
-          <span id="avatarStatePill" class="hud-chip chip-state">待機中（傾聴モード）</span>
+          <span id="avatarStatePill" class="hud-chip chip-state" data-state="idle">⏸️ 待機中</span>
         </div>
       </header>
 
@@ -603,6 +601,20 @@
         <button id="cancelNewProjectBtn" type="button" class="btn-ghost-light">キャンセル</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- MDL-04: 未完了会議の破棄確認モーダル -->
+  <dialog id="leaveMeetingDialog" class="modal-dialog" closedby="any" aria-labelledby="leaveMeetingDialogTitle">
+    <div class="dialog-inner">
+      <h2 id="leaveMeetingDialogTitle">会議を終了せずにロビーへ戻りますか？</h2>
+      <p class="drawer-subtext">
+        まだ「会議を締める」を実行していないため、このままロビーへ戻ると今回の会議内容（発言ログ・議事ボード）は保存されず破棄されます。議事録を保存する場合は「会議を締める」を実行してください。
+      </p>
+      <div class="dialog-buttons">
+        <button id="confirmLeaveMeetingBtn" type="button" class="btn-danger-solid">破棄してロビーへ戻る</button>
+        <button id="cancelLeaveMeetingBtn" type="button" class="btn-ghost-light">会議を続ける</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- 非ブロッキング・トースト通知コンテナ -->

@@ -213,28 +213,28 @@ def create_project(name: str, client_name: str = "") -> dict[str, Any]:
     return {"id": pid, "name": name.strip(), "client_name": client_name.strip(), "created_at": now}
 
 
-def list_meetings(project_id: str | None = None) -> list[dict[str, Any]]:
+def list_meetings(project_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+    where_clauses: list[str] = []
+    params: list[Any] = []
+    if project_id:
+        where_clauses.append("m.project_id = ?")
+        params.append(project_id)
+    if status:
+        where_clauses.append("m.status = ?")
+        params.append(status)
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
     with get_conn() as conn:
-        if project_id:
-            rows = conn.execute(
-                """
-                SELECT m.*, p.name AS project_name, p.client_name
-                FROM meetings m
-                JOIN projects p ON p.id = m.project_id
-                WHERE m.project_id = ?
-                ORDER BY m.started_at DESC
-                """,
-                (project_id,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT m.*, p.name AS project_name, p.client_name
-                FROM meetings m
-                JOIN projects p ON p.id = m.project_id
-                ORDER BY m.started_at DESC
-                """
-            ).fetchall()
+        rows = conn.execute(
+            f"""
+            SELECT m.*, p.name AS project_name, p.client_name
+            FROM meetings m
+            JOIN projects p ON p.id = m.project_id
+            {where_sql}
+            ORDER BY m.started_at DESC
+            """,
+            params,
+        ).fetchall()
 
         board_count_rows = conn.execute(
             """
@@ -318,7 +318,7 @@ def create_meeting(
 
     with get_conn() as conn:
         prev = conn.execute(
-            "SELECT id FROM meetings WHERE project_id = ? ORDER BY started_at DESC LIMIT 1",
+            "SELECT id FROM meetings WHERE project_id = ? AND status = 'completed' ORDER BY started_at DESC LIMIT 1",
             (project_id,),
         ).fetchone()
 
@@ -865,6 +865,21 @@ def complete_meeting_summary(
             (summary_markdown, now, meeting_id),
         )
         return build_agenda_state(meeting_id, conn=conn)
+
+
+def delete_active_meeting(meeting_id: str) -> bool:
+    """未完了（進行中）の会議とその関連データを破棄する。完了済み会議は削除できない。"""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT status FROM meetings WHERE id = ?",
+            (meeting_id,),
+        ).fetchone()
+        if not row:
+            raise KeyError("会議が見つかりません。")
+        if row["status"] == "completed":
+            raise ValueError("完了済みの会議は破棄できません。")
+        conn.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
+    return True
 
 
 def log_agent_run(
