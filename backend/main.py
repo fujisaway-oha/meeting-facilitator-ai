@@ -54,7 +54,10 @@ class ConnectionManager:
 
 
 ws_manager = ConnectionManager()
-scribe_coordinator = scribe_queue.MeetingScribeCoordinator(broadcast_fn=ws_manager.broadcast)
+scribe_coordinator = scribe_queue.MeetingScribeCoordinator(
+    broadcast_fn=ws_manager.broadcast,
+    debounce_seconds=1.2,
+)
 
 
 @app.on_event("startup")
@@ -395,21 +398,48 @@ async def _run_agenda_speech(
     speaker_id: int | None = None,
 ) -> dict[str, Any]:
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
-    res = await asyncio.to_thread(
-        agents.run_facilitator,
-        meeting_id,
-        detail["meeting"]["agenda"],
-        detail["utterances"],
-        detail["board"],
-        remaining_minutes,
-        "",
-        model,
-        use_mock,
-        agenda_state,
-        agenda_event,
-        event_meta,
-        facilitator_id,
-    )
+    used_fallback = False
+    try:
+        async with scribe_coordinator.foreground_priority():
+            res = await asyncio.to_thread(
+                agents.run_facilitator,
+                meeting_id,
+                detail["meeting"]["agenda"],
+                detail["utterances"],
+                detail["board"],
+                remaining_minutes,
+                "",
+                model,
+                use_mock,
+                agenda_state,
+                agenda_event,
+                event_meta,
+                facilitator_id,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Agenda speech LLM failed (meeting_id=%s, event=%s); falling back to template: %s",
+            meeting_id,
+            agenda_event,
+            exc,
+        )
+        used_fallback = True
+        res = agents.run_facilitator(
+            meeting_id,
+            detail["meeting"]["agenda"],
+            detail["utterances"],
+            detail["board"],
+            remaining_minutes,
+            "",
+            model,
+            True,
+            agenda_state,
+            agenda_event,
+            event_meta,
+            facilitator_id,
+        )
+        res["model"] = "fallback"
+
     resolved_speaker = personas.resolve_speaker_id(facilitator_id, speaker_id)
     wav_name = await asyncio.to_thread(
         audio.synthesize_voicevox,
@@ -418,11 +448,12 @@ async def _run_agenda_speech(
         resolved_speaker,
     )
     audio_url = f"/api/audio/{wav_name}" if wav_name else None
-    speak_payload = {
+    speak_payload: dict[str, Any] = {
         "spoken_message": res["spoken_message"],
         "next_focus": res["next_focus"],
         "audio_url": audio_url,
         "model": res["model"],
+        "fallback": used_fallback,
     }
     await ws_manager.broadcast(meeting_id, "facilitator.speak", speak_payload)
     return speak_payload
@@ -440,22 +471,23 @@ async def _execute_summarize_flow(
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
-    await scribe_coordinator.wait_for_meeting(meeting_id)
+    await scribe_coordinator.ensure_ready_for_summarize(meeting_id)
     detail = db.get_meeting_detail(meeting_id)
     preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
 
-    sum_res = await asyncio.to_thread(
-        agents.run_summarizer,
-        meeting_id,
-        detail["meeting"]["title"],
-        detail["meeting"]["agenda"],
-        detail["utterances"],
-        detail["board"],
-        model,
-        use_mock,
-        preview_agenda_state,
-        persona.id,
-    )
+    async with scribe_coordinator.foreground_priority():
+        sum_res = await asyncio.to_thread(
+            agents.run_summarizer,
+            meeting_id,
+            detail["meeting"]["title"],
+            detail["meeting"]["agenda"],
+            detail["utterances"],
+            detail["board"],
+            model,
+            use_mock,
+            preview_agenda_state,
+            persona.id,
+        )
     final_agenda_state = db.complete_meeting_summary(
         meeting_id,
         sum_res["markdown_report"],
@@ -666,6 +698,7 @@ async def api_voice_chat(
     facilitator_id: str = Form("hinata"),
     response_mode: str = Form("name_only"),
     speaker_id: str = Form(""),
+    expect_reply: bool = Form(False),
 ) -> dict[str, Any]:
     """マイク音声をWhisperで文字起こしし、呼びかけ時は音声返答、通常会話時は裏で議事ボード記録のみ行う。"""
     _ensure_meeting_active(meeting_id)
@@ -725,7 +758,7 @@ async def api_voice_chat(
         detail = db.get_meeting_detail(meeting_id)
 
         addressed, match_reason = personas.is_addressed_to_facilitator(
-            user_text, persona.id, resolved_mode
+            user_text, persona.id, resolved_mode, expect_reply=expect_reply
         )
         if not addressed:
             scribe_res = await _record_utterance_and_enqueue_scribe(
@@ -791,19 +824,21 @@ async def api_voice_chat(
         await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
         detail = db.get_meeting_detail(meeting_id)
 
-        turn = await asyncio.to_thread(
-            agents.run_voice_turn,
-            meeting_id,
-            user_text,
-            detail["meeting"]["agenda"],
-            detail["utterances"],
-            detail["board"],
-            remaining_minutes,
-            model or None,
-            use_mock,
-            detail["agenda_state"],
-            persona.id,
-        )
+        async with scribe_coordinator.foreground_priority():
+            turn = await asyncio.to_thread(
+                agents.run_voice_turn,
+                meeting_id,
+                user_text,
+                detail["meeting"]["agenda"],
+                detail["utterances"],
+                detail["board"],
+                remaining_minutes,
+                model or None,
+                use_mock,
+                detail["agenda_state"],
+                persona.id,
+                True,
+            )
 
         # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合も、明示的終了指示のときのみ確定処理を実行する
         if turn.get("action") == "summarize":
@@ -842,10 +877,25 @@ async def api_voice_chat(
 
         if turn.get("action") == "record_and_reply":
             async with scribe_coordinator.get_lock(meeting_id):
-                updated_board = db.sync_board_from_scribe(meeting_id, turn["board"])
+                fresh_detail = db.get_meeting_detail(meeting_id)
+                if fresh_detail["meeting"].get("status") != "completed":
+                    new_plain_board = await asyncio.to_thread(
+                        agents.run_scribe,
+                        meeting_id,
+                        fresh_detail["meeting"]["agenda"],
+                        fresh_detail["utterances"],
+                        fresh_detail["board"],
+                        model or None,
+                        use_mock,
+                        fresh_detail["agenda_state"],
+                        utterance,
+                    )
+                    updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
+                else:
+                    updated_board = fresh_detail["board"]
             await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
         else:
-            updated_board = detail["board"]
+            updated_board = db.get_meeting_detail(meeting_id)["board"]
 
         wav_name = await asyncio.to_thread(
             audio.synthesize_voicevox,
@@ -873,6 +923,9 @@ async def api_voice_chat(
         }
         await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
         return payload
+    except scribe_queue.ScribeNotReadyError as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1131,21 +1184,22 @@ async def api_facilitate(meeting_id: str, body: FacilitateRequest) -> dict[str, 
             if agenda_state.get("has_started") and agenda_state.get("total_count", 0) > 0
             else body.remaining_minutes
         )
-        res = await asyncio.to_thread(
-            agents.run_facilitator,
-            meeting_id,
-            detail["meeting"]["agenda"],
-            detail["utterances"],
-            detail["board"],
-            eff_remaining,
-            body.question,
-            body.model,
-            body.use_mock,
-            agenda_state,
-            "",
-            None,
-            body.facilitator_id,
-        )
+        async with scribe_coordinator.foreground_priority():
+            res = await asyncio.to_thread(
+                agents.run_facilitator,
+                meeting_id,
+                detail["meeting"]["agenda"],
+                detail["utterances"],
+                detail["board"],
+                eff_remaining,
+                body.question,
+                body.model,
+                body.use_mock,
+                agenda_state,
+                "",
+                None,
+                body.facilitator_id,
+            )
         resolved_speaker = personas.resolve_speaker_id(body.facilitator_id, body.speaker_id)
         wav_name = await asyncio.to_thread(
             audio.synthesize_voicevox,
@@ -1180,6 +1234,9 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, An
             facilitator_id=body.facilitator_id,
             speaker_id=body.speaker_id,
         )
+    except scribe_queue.ScribeNotReadyError as exc:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=502, detail=str(exc))

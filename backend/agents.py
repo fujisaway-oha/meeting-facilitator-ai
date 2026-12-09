@@ -662,6 +662,52 @@ def _safe_merge_full_board_fallback(
     return out
 
 
+def _slice_utterances_before(
+    utterances: list[dict[str, Any]],
+    target_utterance: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """対象発言より時系列的に前に位置する発言のみを昇順で返す（#28 後続文脈の混入防止）。"""
+    target_id = target_utterance.get("id")
+    raw_target_seq = target_utterance.get("seq_no")
+    try:
+        target_seq = (
+            int(raw_target_seq)
+            if raw_target_seq is not None and str(raw_target_seq).strip() != ""
+            else None
+        )
+    except (TypeError, ValueError):
+        target_seq = None
+
+    if target_seq is not None:
+        earlier: list[tuple[int, dict[str, Any]]] = []
+        for u in utterances:
+            if target_id is not None and u.get("id") == target_id:
+                continue
+            raw_seq = u.get("seq_no")
+            try:
+                u_seq = (
+                    int(raw_seq)
+                    if raw_seq is not None and str(raw_seq).strip() != ""
+                    else None
+                )
+            except (TypeError, ValueError):
+                u_seq = None
+            if u_seq is not None and u_seq < target_seq:
+                earlier.append((u_seq, u))
+        earlier.sort(key=lambda pair: pair[0])
+        return [u for _, u in earlier]
+
+    for idx, u in enumerate(utterances):
+        if (target_id is not None and u.get("id") == target_id) or u is target_utterance:
+            return list(utterances[:idx])
+    return list(utterances[:-1])
+
+
+def is_skippable_scribe_utterance(text: str, speaker: str = "") -> bool:
+    """書記LLMを呼ばずにスキップ可能な雑談・相槌・進行指示等を判定する。"""
+    return _is_non_board_utterance(text, speaker) or _is_trivial_chitchat_or_ack(text)
+
+
 def run_scribe(
     meeting_id: str,
     agenda: str,
@@ -673,23 +719,27 @@ def run_scribe(
     latest_utterance: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     plain = _plain_board(current_board)
-    if use_mock:
-        return _mock_scribe(utterances, plain)
-
     target_utterance = latest_utterance or (utterances[-1] if utterances else None)
     if target_utterance is None:
         return plain
 
+    if latest_utterance is not None:
+        prev_utterances = _slice_utterances_before(utterances, target_utterance)
+    else:
+        prev_utterances = list(utterances[:-1])
+
+    if use_mock:
+        scoped_utterances = (
+            prev_utterances + [target_utterance]
+            if latest_utterance is not None
+            else utterances
+        )
+        return _mock_scribe(scoped_utterances, plain)
+
     latest_text = str(target_utterance.get("text", "")).strip()
     latest_speaker = str(target_utterance.get("speaker", "参加者")).strip() or "参加者"
-    if _is_non_board_utterance(latest_text, latest_speaker) or _is_trivial_chitchat_or_ack(latest_text):
+    if is_skippable_scribe_utterance(latest_text, latest_speaker):
         return plain
-
-    if latest_utterance is not None:
-        target_id = latest_utterance.get("id")
-        prev_utterances = [u for u in utterances if u.get("id") != target_id]
-    else:
-        prev_utterances = utterances[:-1]
 
     entries, _ = _flatten_board_with_ids(current_board)
     if entries:
@@ -881,6 +931,7 @@ def run_facilitator(
             {"role": "user", "content": user_prompt},
         ],
         model_override=model_override,
+        max_retries=1,
     )
     return {
         "spoken_message": str(
@@ -1072,6 +1123,7 @@ def run_voice_turn(
     use_mock: bool = False,
     agenda_state: dict[str, Any] | None = None,
     facilitator_id: str | None = None,
+    defer_scribe: bool = False,
 ) -> dict[str, Any]:
     """音声で話しかけられた際、必要なら議事ボードも更新しつつ自然な音声返答を返す。"""
     plain = _plain_board(current_board)
@@ -1084,6 +1136,7 @@ def run_voice_turn(
             remaining_minutes,
             agenda_state=agenda_state,
             facilitator_id=persona.id,
+            defer_scribe=defer_scribe,
         )
 
     identity_prompt = personas.build_identity_prompt(persona.id)
@@ -1117,10 +1170,11 @@ def run_voice_turn(
             {"role": "user", "content": user_prompt},
         ],
         model_override=model_override,
+        max_retries=1,
     )
     action = str(parsed.get("action", "facilitate")).strip()
     new_board = plain
-    if action == "record_and_reply":
+    if action == "record_and_reply" and not defer_scribe:
         new_board = run_scribe(
             meeting_id=meeting_id,
             agenda=agenda,
@@ -1515,6 +1569,7 @@ def _mock_voice_turn(
     remaining: int,
     agenda_state: dict[str, Any] | None = None,
     facilitator_id: str | None = None,
+    defer_scribe: bool = False,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     t = user_text.strip()
@@ -1645,7 +1700,7 @@ def _mock_voice_turn(
         }
 
     # 会議の具体的な発言だった場合はボードへ追加して復唱返答する
-    updated = _mock_scribe(utterances, base_board)
+    updated = base_board if defer_scribe else _mock_scribe(utterances, base_board)
     cat_labels = {
         "waiting_materials": "素材待ち",
         "undecided": "未決定事項",

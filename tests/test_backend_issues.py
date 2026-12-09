@@ -961,5 +961,292 @@ class TestIssue17AsyncScribeCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ollama timeout", self.events[0][2]["message"])
 
 
+class TestIssue28ChronologicalScribeContext(unittest.TestCase):
+    def test_delayed_scribe_ignores_subsequent_utterances_for_demonstrative_context(self) -> None:
+        board = _board_dict(
+            undecided=["料金プランの確定", "ロゴ案の方向性"],
+        )
+        # 発言1: 料金プランの言及 / 発言2: 指示語で決定 / 発言3: 後続の別話題（ロゴ案）
+        utterances = [
+            {"id": "u1", "seq_no": 1, "speaker": "参加者", "text": "料金プランについて整理したいです"},
+            {"id": "u2", "seq_no": 2, "speaker": "参加者", "text": "それで決定しましょう"},
+            {"id": "u3", "seq_no": 3, "speaker": "参加者", "text": "あとロゴ案の方向性も検討します"},
+        ]
+
+        captured_contexts: list[str] = []
+
+        def _fake_ollama(meeting_id, role, messages, model_override=None, max_retries=2):
+            captured_contexts.append(messages[1]["content"])
+            # モデルが誤って後続のロゴ案(B2)まで決定移動を返しても、後続文脈が除外されているため B2 は拒否され B1 のみ許可される
+            return (
+                {
+                    "add": [],
+                    "move": [
+                        {"id": "B1", "to_category": "decisions"},
+                        {"id": "B2", "to_category": "decisions"},
+                    ],
+                    "update": [],
+                    "remove": [],
+                },
+                "mock-llm",
+            )
+
+        with mock.patch.object(agents, "_call_ollama_json_with_retry", side_effect=_fake_ollama):
+            result = agents.run_scribe(
+                meeting_id="m-28",
+                agenda="テスト",
+                utterances=utterances,
+                current_board=board,
+                use_mock=False,
+                latest_utterance=utterances[1],  # 発言2(seq_no=2)を遅延処理
+            )
+
+        # 後続の発言3は直前文脈に含まれないこと
+        self.assertEqual(len(captured_contexts), 1)
+        self.assertIn("料金プランについて整理したいです", captured_contexts[0])
+        self.assertNotIn("あとロゴ案の方向性も検討します", captured_contexts[0])
+
+        # 直前の発言1に対応する「料金プランの確定」のみ決定へ移り、「ロゴ案の方向性」は未決定に残ること
+        self.assertEqual(result["decisions"], ["料金プランの確定"])
+        self.assertEqual(result["undecided"], ["ロゴ案の方向性"])
+
+        md = agents.build_markdown(
+            title="時系列検証会議",
+            agenda="テスト",
+            board=result,
+            next_actions=[],
+            utterances=utterances,
+        )
+        self.assertIn("## 決定事項\n- 料金プランの確定", md)
+        self.assertIn("## 未決定事項・要確認（次回引き継ぎ対象）\n- ロゴ案の方向性", md)
+
+
+class TestIssue27VoiceTurnScribeConcurrency(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue27検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="ボード競合防止テスト会議",
+            agenda="1. 確認",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        self.coordinator = scribe_queue.MeetingScribeCoordinator()
+
+    async def asyncTearDown(self) -> None:
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_voice_turn_defer_scribe_and_async_scribe_preserve_both_decisions(self) -> None:
+        u1 = db.add_utterance(self.meeting_id, "ドメインはexample.jpで決定しました", "参加者", "stt")
+        u2 = db.add_utterance(self.meeting_id, "日向さん、ロゴは青で決定しました", "音声対話", "stt")
+
+        detail_snapshot = db.get_meeting_detail(self.meeting_id)
+
+        # 音声対話の run_voice_turn(defer_scribe=True) は呼び出し時の古いボードスナップショットを受け取る
+        voice_turn = agents.run_voice_turn(
+            meeting_id=self.meeting_id,
+            user_text=u2["text"],
+            agenda=detail_snapshot["meeting"]["agenda"],
+            utterances=detail_snapshot["utterances"],
+            current_board=detail_snapshot["board"],
+            use_mock=True,
+            agenda_state=detail_snapshot["agenda_state"],
+            facilitator_id="hinata",
+            defer_scribe=True,
+        )
+        self.assertEqual(voice_turn["action"], "record_and_reply")
+
+        # 先に別発言 u1 の非同期書記が完了して未ロック決定事項を保存したケース
+        self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u1, model=None, use_mock=True)
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+
+        # その後、音声対話側がロック内で最新ボードを読み戻して u2 の書記を適用しても u1 の決定事項が消えないこと
+        async with self.coordinator.get_lock(self.meeting_id):
+            fresh = db.get_meeting_detail(self.meeting_id)
+            updated_plain = agents.run_scribe(
+                meeting_id=self.meeting_id,
+                agenda=fresh["meeting"]["agenda"],
+                utterances=fresh["utterances"],
+                current_board=fresh["board"],
+                use_mock=True,
+                agenda_state=fresh["agenda_state"],
+                latest_utterance=u2,
+            )
+            saved_board = db.sync_board_from_scribe(self.meeting_id, updated_plain)
+
+        decisions = [it["content"] for it in saved_board["decisions"]]
+        self.assertIn("ドメインはexample.jpで決定しました", decisions)
+        self.assertIn("日向さん、ロゴは青で決定しました", decisions)
+
+        md = agents.build_markdown(
+            title=fresh["meeting"]["title"],
+            agenda=fresh["meeting"]["agenda"],
+            board={cat: [it["content"] for it in saved_board[cat]] for cat in db.CATEGORIES},
+            next_actions=[],
+            utterances=fresh["utterances"],
+        )
+        self.assertIn("ドメインはexample.jpで決定しました", md)
+        self.assertIn("日向さん、ロゴは青で決定しました", md)
+
+
+class TestIssue26SummarizeBlocksOnPendingOrFailedScribe(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue26検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="締め前書記待機テスト",
+            agenda="",
+            duration_minutes=30,
+            carry_over=False,
+            agenda_items=[{"title": "議題1", "allocated_minutes": 10, "goal": "決定"}],
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        db.start_agenda(self.meeting_id)
+        self.coordinator = scribe_queue.MeetingScribeCoordinator()
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_ensure_ready_blocks_on_timeout_and_succeeds_after_completion(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            started.set()
+            release.wait(timeout=3.0)
+            return {
+                "decisions": ["最後に確定した重要事項"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u = db.add_utterance(self.meeting_id, "最後に重要事項を決定しました", "参加者", "stt")
+        with mock.patch.object(agents, "run_scribe", side_effect=_slow_scribe):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u, model=None, use_mock=False)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx:
+                await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=0.05)
+            self.assertEqual(ctx.exception.reason, "timeout")
+
+            # 確定前状態が維持されていること
+            mid_detail = db.get_meeting_detail(self.meeting_id)
+            self.assertEqual(mid_detail["meeting"]["status"], "active")
+            self.assertEqual(mid_detail["agenda_state"]["current_item"]["status"], "in_progress")
+
+            release.set()
+            await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=2.0)
+
+        ready_detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(
+            [it["content"] for it in ready_detail["board"]["decisions"]],
+            ["最後に確定した重要事項"],
+        )
+
+    async def test_ensure_ready_blocks_when_scribe_continues_failing(self) -> None:
+        u = db.add_utterance(self.meeting_id, "大事な決定事項です", "参加者", "stt")
+        with mock.patch.object(agents, "run_scribe", side_effect=RuntimeError("ollama down")):
+            self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u, model=None, use_mock=False)
+            await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx:
+                await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=1.0)
+            self.assertEqual(ctx.exception.reason, "failed")
+            self.assertGreaterEqual(ctx.exception.failed_count, 1)
+
+
+class TestIssue23ForegroundPriorityAndDebounce(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue23検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="優先制御テスト会議",
+            agenda="テスト",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        self.coordinator = scribe_queue.MeetingScribeCoordinator(debounce_seconds=5.0)
+
+    async def asyncTearDown(self) -> None:
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_foreground_priority_delays_background_scribe_and_wait_flushes_debounce(self) -> None:
+        scribe_called = threading.Event()
+
+        def _fast_scribe(meeting_id, agenda, utterances, current_board, model, use_mock, agenda_state, latest_utterance):
+            scribe_called.set()
+            return {
+                "decisions": ["優先制御後の記録"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            }
+
+        u_skip = db.add_utterance(self.meeting_id, "こんにちは", "参加者", "stt")
+        u_real = db.add_utterance(self.meeting_id, "仕様をA案で決定します", "参加者", "stt")
+
+        with mock.patch.object(agents, "run_scribe", side_effect=_fast_scribe) as mock_scribe:
+            async with self.coordinator.foreground_priority():
+                skip_task = self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u_skip, model=None, use_mock=False)
+                await skip_task
+                self.coordinator.enqueue(meeting_id=self.meeting_id, utterance=u_real, model=None, use_mock=False)
+                # 5秒デバウンスを即フラッシュしても、表の foreground_priority 解放までは書記が開始しない
+                done_while_fg = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=0.05)
+                self.assertFalse(done_while_fg)
+                self.assertFalse(scribe_called.is_set())
+
+            done_after_fg = await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+            self.assertTrue(done_after_fg)
+            self.assertTrue(scribe_called.is_set())
+            self.assertEqual(mock_scribe.call_count, 1)
+
+
+class TestIssue25FollowupReplyAddressing(unittest.TestCase):
+    def test_expect_reply_accepts_followup_without_name(self) -> None:
+        addressed_off, _ = personas.is_addressed_to_facilitator(
+            "はい、5分延長してください", "hinata", "name_only", expect_reply=False
+        )
+        self.assertFalse(addressed_off)
+
+        addressed_on, reason = personas.is_addressed_to_facilitator(
+            "はい、5分延長してください", "hinata", "name_only", expect_reply=True
+        )
+        self.assertTrue(addressed_on)
+        self.assertEqual(reason, "followup_reply")
+
+        addressed_next, reason_next = personas.is_addressed_to_facilitator(
+            "次の議題へお願いします", "hinata", "name_only", expect_reply=True
+        )
+        self.assertTrue(addressed_next)
+        self.assertEqual(reason_next, "followup_reply")
+
+        # 返答ではない通常の雑談は expect_reply=True でも誤って呼びかけにしない
+        addressed_chat, _ = personas.is_addressed_to_facilitator(
+            "ドローンの導入を考えています", "hinata", "name_only", expect_reply=True
+        )
+        self.assertFalse(addressed_chat)
+
+
 if __name__ == "__main__":
     unittest.main()
