@@ -101,14 +101,17 @@ class MeetingScribeCoordinator:
         self,
         broadcast_fn: BroadcastFn | None = None,
         debounce_seconds: float = 0.0,
+        default_wait_timeout: float = 30.0,
     ) -> None:
         self._broadcast_fn = broadcast_fn
         self._debounce_seconds = max(0.0, float(debounce_seconds))
+        self._default_wait_timeout = max(0.0, float(default_wait_timeout))
         self._locks: dict[str, asyncio.Lock] = {}
         self._queues: dict[str, list[_QueuedScribeItem]] = defaultdict(list)
         self._active_items: dict[str, _QueuedScribeItem | None] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._flush_events: dict[str, asyncio.Event] = {}
+        self._sync_waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
         self._failed_items: dict[str, list[_QueuedScribeItem]] = defaultdict(list)
         self._last_errors: dict[str, str] = {}
         self._foreground_count = 0
@@ -132,7 +135,119 @@ class MeetingScribeCoordinator:
     def pending_count(self, meeting_id: str) -> int:
         queued = len(self._queues.get(meeting_id, []))
         active = 1 if self._active_items.get(meeting_id) is not None else 0
-        return queued + active
+        sync_active = len(self._sync_waiters.get(meeting_id, ()))
+        return queued + active + sync_active
+
+    @asynccontextmanager
+    async def track_sync_scribe(self, meeting_id: str) -> AsyncIterator[None]:
+        """同期書記処理の実行中状態を追跡し、締め前待機の対象に含める（#32）。"""
+        done_event = asyncio.Event()
+        self._sync_waiters[meeting_id].add(done_event)
+        try:
+            yield
+        finally:
+            waiters = self._sync_waiters.get(meeting_id)
+            if waiters is not None:
+                waiters.discard(done_event)
+                if not waiters:
+                    self._sync_waiters.pop(meeting_id, None)
+            done_event.set()
+
+    async def _execute_sync_scribe(
+        self,
+        *,
+        meeting_id: str,
+        utterance: dict[str, Any],
+        model: str | None,
+        use_mock: bool,
+        broadcast_board: bool,
+        record_failure: bool,
+    ) -> dict[str, Any]:
+        async with self.get_lock(meeting_id):
+            detail = db.get_meeting_detail(meeting_id)
+            if detail["meeting"].get("status") == "completed":
+                logger.info(
+                    "Skipping sync scribe because meeting is completed (meeting_id=%s)",
+                    meeting_id,
+                )
+                return detail["board"]
+
+            scoped_utterances = _filter_utterances_upto(detail["utterances"], utterance)
+            try:
+                new_plain_board = await asyncio.to_thread(
+                    agents.run_scribe,
+                    meeting_id,
+                    detail["meeting"]["agenda"],
+                    scoped_utterances,
+                    detail["board"],
+                    model,
+                    use_mock,
+                    detail["agenda_state"],
+                    utterance,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if record_failure:
+                    try:
+                        latest_on_err = db.get_meeting_detail(meeting_id)
+                        is_completed = latest_on_err["meeting"].get("status") == "completed"
+                    except Exception:
+                        is_completed = False
+                    if not is_completed:
+                        self._failed_items[meeting_id].append(
+                            _QueuedScribeItem(
+                                utterance=utterance,
+                                model=model,
+                                use_mock=use_mock,
+                            )
+                        )
+                        self._last_errors[meeting_id] = str(exc)
+                raise
+
+            latest = db.get_meeting_detail(meeting_id)
+            if latest["meeting"].get("status") == "completed":
+                logger.info(
+                    "Skipping delayed sync scribe board update because meeting is completed (meeting_id=%s)",
+                    meeting_id,
+                )
+                return latest["board"]
+
+            updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
+            if broadcast_board:
+                await self._broadcast(meeting_id, "board.updated", {"board": updated_board})
+            return updated_board
+
+    async def run_sync_scribe(
+        self,
+        *,
+        meeting_id: str,
+        utterance: dict[str, Any],
+        model: str | None,
+        use_mock: bool,
+        broadcast_board: bool = True,
+        record_failure: bool = True,
+        already_tracked: bool = False,
+    ) -> dict[str, Any]:
+        """同期書記処理をコーディネータ配下で直列実行し、完了確認と確定後保護を行う（#32）。"""
+        if already_tracked:
+            return await self._execute_sync_scribe(
+                meeting_id=meeting_id,
+                utterance=utterance,
+                model=model,
+                use_mock=use_mock,
+                broadcast_board=broadcast_board,
+                record_failure=record_failure,
+            )
+        async with self.track_sync_scribe(meeting_id):
+            return await self._execute_sync_scribe(
+                meeting_id=meeting_id,
+                utterance=utterance,
+                model=model,
+                use_mock=use_mock,
+                broadcast_board=broadcast_board,
+                record_failure=record_failure,
+            )
 
     def failed_count(self, meeting_id: str) -> int:
         return len(self._failed_items.get(meeting_id, []))
@@ -273,13 +388,16 @@ class MeetingScribeCoordinator:
             if not self._queues.get(meeting_id):
                 self._queues.pop(meeting_id, None)
 
-    async def wait_for_meeting(self, meeting_id: str, timeout: float = 30.0) -> bool:
-        """指定会議の保留中バックグラウンド書記タスクが完了するまで待機する。"""
+    async def wait_for_meeting(self, meeting_id: str, timeout: float | None = None) -> bool:
+        """指定会議の保留中バックグラウンド書記および同期書記タスクが完了するまで待機する。"""
+        resolved_timeout = self._default_wait_timeout if timeout is None else timeout
         self._get_flush_event(meeting_id).set()
-        deadline = time.monotonic() + max(0.0, timeout)
+        deadline = time.monotonic() + max(0.0, resolved_timeout)
         while True:
             worker = self._workers.get(meeting_id)
-            if (worker is None or worker.done()) and self.pending_count(meeting_id) == 0:
+            worker_running = worker is not None and not worker.done()
+            sync_events = list(self._sync_waiters.get(meeting_id, ()))
+            if not worker_running and not sync_events and self.pending_count(meeting_id) == 0:
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -289,18 +407,38 @@ class MeetingScribeCoordinator:
                     meeting_id,
                 )
                 return False
-            if worker is not None and not worker.done():
-                await asyncio.wait({worker}, timeout=remaining)
-            else:
-                await asyncio.sleep(min(0.01, remaining))
+            wait_targets: set[asyncio.Task[Any]] = set()
+            temp_tasks: list[asyncio.Task[Any]] = []
+            if worker_running and worker is not None:
+                wait_targets.add(worker)
+            for evt in sync_events:
+                t = asyncio.create_task(evt.wait())
+                temp_tasks.append(t)
+                wait_targets.add(t)
+            try:
+                if wait_targets:
+                    await asyncio.wait(
+                        wait_targets,
+                        timeout=remaining,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                else:
+                    await asyncio.sleep(min(0.01, remaining))
+            finally:
+                for t in temp_tasks:
+                    if not t.done():
+                        t.cancel()
+                if temp_tasks:
+                    await asyncio.gather(*temp_tasks, return_exceptions=True)
 
     async def ensure_ready_for_summarize(
         self,
         meeting_id: str,
-        timeout: float = 30.0,
+        timeout: float | None = None,
     ) -> None:
-        """会議締め前に書記の完了・未反映エラーなしを保証する（#26）。未完了・失敗時は確定を止める。"""
-        done = await self.wait_for_meeting(meeting_id, timeout=timeout)
+        """会議締め前に書記の完了・未反映エラーなしを保証する（#26, #32）。未完了・失敗時は確定を止める。"""
+        resolved_timeout = self._default_wait_timeout if timeout is None else timeout
+        done = await self.wait_for_meeting(meeting_id, timeout=resolved_timeout)
         if not done:
             pending = self.pending_count(meeting_id)
             failed = self.failed_count(meeting_id)
@@ -320,7 +458,11 @@ class MeetingScribeCoordinator:
                     model=failed_item.model,
                     use_mock=failed_item.use_mock,
                 )
-            retry_timeout = max(1.0, min(timeout, 15.0)) if timeout >= 1.0 else timeout
+            retry_timeout = (
+                max(1.0, min(resolved_timeout, 15.0))
+                if resolved_timeout >= 1.0
+                else resolved_timeout
+            )
             retry_done = await self.wait_for_meeting(meeting_id, timeout=retry_timeout)
             remaining_failed = self.failed_count(meeting_id)
             if not retry_done:

@@ -335,24 +335,17 @@ async def _process_utterance_and_scribe(
     use_mock: bool,
 ) -> dict[str, Any]:
     utterance = db.add_utterance(meeting_id, text=text, speaker=speaker, source=source)
-    await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
-    await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
-
-    async with scribe_coordinator.get_lock(meeting_id):
-        detail = db.get_meeting_detail(meeting_id)
-        new_plain_board = await asyncio.to_thread(
-            agents.run_scribe,
-            meeting_id,
-            detail["meeting"]["agenda"],
-            detail["utterances"],
-            detail["board"],
-            model,
-            use_mock,
-            detail["agenda_state"],
-            utterance,
+    async with scribe_coordinator.track_sync_scribe(meeting_id):
+        await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
+        updated_board = await scribe_coordinator.run_sync_scribe(
+            meeting_id=meeting_id,
+            utterance=utterance,
+            model=model,
+            use_mock=use_mock,
+            broadcast_board=True,
+            already_tracked=True,
         )
-        updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
-    await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
     return {"utterance": utterance, "board": updated_board}
 
@@ -472,27 +465,30 @@ async def _execute_summarize_flow(
     persona = personas.get_persona(facilitator_id)
     resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
     await scribe_coordinator.ensure_ready_for_summarize(meeting_id)
-    detail = db.get_meeting_detail(meeting_id)
-    preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
+    async with scribe_coordinator.get_lock(meeting_id):
+        detail = db.get_meeting_detail(meeting_id)
+        if detail["meeting"].get("status") == "completed":
+            raise HTTPException(status_code=400, detail="この会議はすでに終了しています。")
+        preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
 
-    async with scribe_coordinator.foreground_priority():
-        sum_res = await asyncio.to_thread(
-            agents.run_summarizer,
+        async with scribe_coordinator.foreground_priority():
+            sum_res = await asyncio.to_thread(
+                agents.run_summarizer,
+                meeting_id,
+                detail["meeting"]["title"],
+                detail["meeting"]["agenda"],
+                detail["utterances"],
+                detail["board"],
+                model,
+                use_mock,
+                preview_agenda_state,
+                persona.id,
+            )
+        final_agenda_state = db.complete_meeting_summary(
             meeting_id,
-            detail["meeting"]["title"],
-            detail["meeting"]["agenda"],
-            detail["utterances"],
-            detail["board"],
-            model,
-            use_mock,
-            preview_agenda_state,
-            persona.id,
+            sum_res["markdown_report"],
+            completed_at=snapshot_dt,
         )
-    final_agenda_state = db.complete_meeting_summary(
-        meeting_id,
-        sum_res["markdown_report"],
-        completed_at=snapshot_dt,
-    )
     audio.cleanup_audio_cache()
     wav_name = await asyncio.to_thread(
         audio.synthesize_voicevox,
@@ -876,24 +872,13 @@ async def api_voice_chat(
             )
 
         if turn.get("action") == "record_and_reply":
-            async with scribe_coordinator.get_lock(meeting_id):
-                fresh_detail = db.get_meeting_detail(meeting_id)
-                if fresh_detail["meeting"].get("status") != "completed":
-                    new_plain_board = await asyncio.to_thread(
-                        agents.run_scribe,
-                        meeting_id,
-                        fresh_detail["meeting"]["agenda"],
-                        fresh_detail["utterances"],
-                        fresh_detail["board"],
-                        model or None,
-                        use_mock,
-                        fresh_detail["agenda_state"],
-                        utterance,
-                    )
-                    updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
-                else:
-                    updated_board = fresh_detail["board"]
-            await ws_manager.broadcast(meeting_id, "board.updated", {"board": updated_board})
+            updated_board = await scribe_coordinator.run_sync_scribe(
+                meeting_id=meeting_id,
+                utterance=utterance,
+                model=model or None,
+                use_mock=use_mock,
+                broadcast_board=True,
+            )
         else:
             updated_board = db.get_meeting_detail(meeting_id)["board"]
 
@@ -926,6 +911,9 @@ async def api_voice_chat(
     except scribe_queue.ScribeNotReadyError as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=409, detail=str(exc))
+    except HTTPException:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=502, detail=str(exc))
@@ -1237,6 +1225,9 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, An
     except scribe_queue.ScribeNotReadyError as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=409, detail=str(exc))
+    except HTTPException:
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+        raise
     except Exception as exc:
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
         raise HTTPException(status_code=502, detail=str(exc))
