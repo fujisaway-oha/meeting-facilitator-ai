@@ -1545,5 +1545,131 @@ class TestIssue34RejectInputDuringSummarize(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestIssue36AudioEnqueueBeforeBroadcast(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue36検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="音声保存とキュー登録競合テスト会議",
+            agenda="音声保存後締め検証",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        self.coordinator = scribe_queue.MeetingScribeCoordinator()
+
+    async def asyncTearDown(self) -> None:
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_pending_token_blocks_summarize_until_released_and_resets_count(self) -> None:
+        token = self.coordinator.begin_pending_scribe(self.meeting_id)
+        self.assertEqual(self.coordinator.pending_count(self.meeting_id), 1)
+
+        with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx:
+            await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=0.05)
+        self.assertEqual(ctx.exception.reason, "timeout")
+        self.assertEqual(ctx.exception.pending_count, 1)
+
+        wait_task = asyncio.create_task(
+            self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=2.0)
+        )
+        await asyncio.sleep(0.02)
+        self.assertFalse(wait_task.done())
+
+        self.coordinator.end_pending_scribe(self.meeting_id, token)
+        await wait_task
+        self.assertEqual(self.coordinator.pending_count(self.meeting_id), 0)
+
+    async def test_enqueued_audio_utterance_waits_for_scribe_and_appears_in_board_and_markdown(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        orig_run_scribe = agents.run_scribe
+
+        def _held_mock_scribe(
+            meeting_id,
+            agenda,
+            utterances,
+            current_board,
+            model,
+            use_mock,
+            agenda_state,
+            latest_utterance,
+        ):
+            started.set()
+            release.wait(timeout=3.0)
+            return orig_run_scribe(
+                meeting_id,
+                agenda,
+                utterances,
+                current_board,
+                model,
+                True,
+                agenda_state,
+                latest_utterance,
+            )
+
+        utterance = db.add_utterance(
+            self.meeting_id,
+            text="公開日は六月三日に決定",
+            speaker="参加者",
+            source="stt",
+        )
+        with mock.patch.object(agents, "run_scribe", side_effect=_held_mock_scribe):
+            self.coordinator.enqueue(
+                meeting_id=self.meeting_id,
+                utterance=utterance,
+                model=None,
+                use_mock=True,
+            )
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx:
+                await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=0.05)
+            self.assertEqual(ctx.exception.reason, "timeout")
+            self.assertEqual(db.get_meeting_detail(self.meeting_id)["meeting"]["status"], "active")
+
+            release.set()
+            await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=2.0)
+
+        ready_detail = db.get_meeting_detail(self.meeting_id)
+        preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(self.meeting_id)
+        sum_res = agents.run_summarizer(
+            self.meeting_id,
+            ready_detail["meeting"]["title"],
+            ready_detail["meeting"]["agenda"],
+            ready_detail["utterances"],
+            ready_detail["board"],
+            None,
+            True,
+            preview_agenda_state,
+            "hinata",
+        )
+        db.complete_meeting_summary(
+            self.meeting_id,
+            sum_res["markdown_report"],
+            completed_at=snapshot_dt,
+        )
+
+        final_detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(final_detail["meeting"]["status"], "completed")
+        self.assertEqual(
+            [it["content"] for it in final_detail["board"]["decisions"]],
+            ["公開日は六月三日に決定"],
+        )
+        decisions_section = (
+            final_detail["meeting"]["summary_markdown"]
+            .split("## 決定事項", 1)[1]
+            .split("## ", 1)[0]
+        )
+        self.assertIn("公開日は六月三日に決定", decisions_section)
+
+
 if __name__ == "__main__":
     unittest.main()

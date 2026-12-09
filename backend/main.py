@@ -369,9 +369,6 @@ async def _record_utterance_and_enqueue_scribe(
     """発言の保存・即時配信のみ先行し、書記LLMによるボード更新はバックグラウンドへ委譲する。"""
     _ensure_meeting_active(meeting_id)
     utterance = db.add_utterance(meeting_id, text=text, speaker=speaker, source=source)
-    await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
-    await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
-
     detail = db.get_meeting_detail(meeting_id)
     scribe_coordinator.enqueue(
         meeting_id=meeting_id,
@@ -379,6 +376,9 @@ async def _record_utterance_and_enqueue_scribe(
         model=model,
         use_mock=use_mock,
     )
+    await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
+    if not scribe_coordinator.is_summarizing(meeting_id):
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
     return {
         "utterance": utterance,
         "board": detail["board"],
@@ -837,70 +837,80 @@ async def api_voice_chat(
             )
 
         utterance = db.add_utterance(meeting_id, text=user_text, speaker="音声対話", source="stt")
-        await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
-        detail = db.get_meeting_detail(meeting_id)
+        pending_token: asyncio.Event | None = scribe_coordinator.begin_pending_scribe(meeting_id)
+        try:
+            await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
+            detail = db.get_meeting_detail(meeting_id)
 
-        async with scribe_coordinator.foreground_priority():
-            turn = await asyncio.to_thread(
-                agents.run_voice_turn,
-                meeting_id,
-                user_text,
-                detail["meeting"]["agenda"],
-                detail["utterances"],
-                detail["board"],
-                remaining_minutes,
-                model or None,
-                use_mock,
-                detail["agenda_state"],
-                persona.id,
-                True,
-            )
-
-        # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合も、明示的終了指示のときのみ確定処理を実行する
-        if turn.get("action") == "summarize":
-            if agents.is_close_meeting_request(user_text):
-                return await _execute_summarize_flow(
+            async with scribe_coordinator.foreground_priority():
+                turn = await asyncio.to_thread(
+                    agents.run_voice_turn,
                     meeting_id,
-                    detail,
+                    user_text,
+                    detail["meeting"]["agenda"],
+                    detail["utterances"],
+                    detail["board"],
+                    remaining_minutes,
                     model or None,
                     use_mock,
+                    detail["agenda_state"],
+                    persona.id,
+                    True,
+                )
+
+            # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合も、明示的終了指示のときのみ確定処理を実行する
+            if turn.get("action") == "summarize":
+                if agents.is_close_meeting_request(user_text):
+                    scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
+                    pending_token = None
+                    return await _execute_summarize_flow(
+                        meeting_id,
+                        detail,
+                        model or None,
+                        use_mock,
+                        user_text=user_text,
+                        utterance=utterance,
+                        facilitator_id=persona.id,
+                        speaker_id=resolved_speaker,
+                    )
+                turn["action"] = "facilitate"
+                if not str(turn.get("spoken_message", "")).strip():
+                    turn["spoken_message"] = (
+                        "ここまでの内容を整理して継続します。"
+                        "会議を終了して議事録を確定する場合は「会議を終了してください」とお伝えください。"
+                    )
+
+            if turn.get("action") in ("start_agenda", "next_agenda", "extend_agenda") and detail["agenda_state"]["total_count"] > 0:
+                scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
+                pending_token = None
+                return await _execute_agenda_voice_command(
+                    meeting_id=meeting_id,
+                    detail=detail,
+                    cmd=str(turn["action"]),
+                    extend_minutes=int(turn.get("extend_minutes") or 5),
+                    remaining_minutes=remaining_minutes,
+                    model=model or None,
+                    use_mock=use_mock,
                     user_text=user_text,
                     utterance=utterance,
                     facilitator_id=persona.id,
                     speaker_id=resolved_speaker,
                 )
-            turn["action"] = "facilitate"
-            if not str(turn.get("spoken_message", "")).strip():
-                turn["spoken_message"] = (
-                    "ここまでの内容を整理して継続します。"
-                    "会議を終了して議事録を確定する場合は「会議を終了してください」とお伝えください。"
+
+            if turn.get("action") == "record_and_reply":
+                updated_board = await scribe_coordinator.run_sync_scribe(
+                    meeting_id=meeting_id,
+                    utterance=utterance,
+                    model=model or None,
+                    use_mock=use_mock,
+                    broadcast_board=True,
+                    already_tracked=True,
                 )
-
-        if turn.get("action") in ("start_agenda", "next_agenda", "extend_agenda") and detail["agenda_state"]["total_count"] > 0:
-            return await _execute_agenda_voice_command(
-                meeting_id=meeting_id,
-                detail=detail,
-                cmd=str(turn["action"]),
-                extend_minutes=int(turn.get("extend_minutes") or 5),
-                remaining_minutes=remaining_minutes,
-                model=model or None,
-                use_mock=use_mock,
-                user_text=user_text,
-                utterance=utterance,
-                facilitator_id=persona.id,
-                speaker_id=resolved_speaker,
-            )
-
-        if turn.get("action") == "record_and_reply":
-            updated_board = await scribe_coordinator.run_sync_scribe(
-                meeting_id=meeting_id,
-                utterance=utterance,
-                model=model or None,
-                use_mock=use_mock,
-                broadcast_board=True,
-            )
-        else:
-            updated_board = db.get_meeting_detail(meeting_id)["board"]
+            else:
+                updated_board = db.get_meeting_detail(meeting_id)["board"]
+        finally:
+            scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
+            pending_token = None
 
         wav_name = await asyncio.to_thread(
             audio.synthesize_voicevox,
