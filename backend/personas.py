@@ -164,6 +164,25 @@ DIRECT_FACILITATOR_REQUEST_MARKERS: tuple[str, ...] = (
     "聞こえてますか",
 )
 
+_FOLLOWUP_REPLY_MARKERS: tuple[str, ...] = (
+    "はい",
+    "ええ",
+    "うん",
+    "いいえ",
+    "お願い",
+    "延長",
+    "次へ",
+    "次に",
+    "進めて",
+    "進んで",
+    "大丈夫",
+    "不要",
+    "そのまま",
+    "続けて",
+    "締め",
+    "終わ",
+)
+
 _WHITESPACE_RE = re.compile(r"[\s　]+")
 _NON_NAME_COMPOUNDS_RE = re.compile(r"(日向ぼっこ|日向水|日向臭[いく]?)")
 _OTHER_NAMED_ENTITY_RE = re.compile(
@@ -255,10 +274,21 @@ def _normalize_for_match(text: str) -> str:
     return _WHITESPACE_RE.sub("", text.strip()).lower()
 
 
+def is_followup_reply(text: str) -> bool:
+    """アバターの問いかけ直後の返答待ちウィンドウで、返答・進行指示らしい発話かを判定する。"""
+    normalized = _normalize_for_match(text)
+    if not normalized:
+        return False
+    if any(marker.lower() in normalized for marker in DIRECT_FACILITATOR_REQUEST_MARKERS):
+        return True
+    return any(marker.lower() in normalized for marker in _FOLLOWUP_REPLY_MARKERS)
+
+
 def is_addressed_to_facilitator(
     text: str,
     facilitator_id: str | None = None,
     mode: str | None = "name_only",
+    expect_reply: bool = False,
 ) -> tuple[bool, str]:
     """発話がファシリテーターへの呼びかけ／指示かどうかを判定する。"""
     resolved_mode = normalize_response_mode(mode)
@@ -283,6 +313,9 @@ def is_addressed_to_facilitator(
         for marker in DIRECT_FACILITATOR_REQUEST_MARKERS:
             if marker.lower() in normalized:
                 return True, "direct_request"
+
+    if expect_reply and is_followup_reply(text):
+        return True, "followup_reply"
 
     return False, "not_addressed"
 
