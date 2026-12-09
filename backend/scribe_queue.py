@@ -157,20 +157,31 @@ class MeetingScribeCoordinator:
         finally:
             self._summarizing_meetings.discard(meeting_id)
 
+    def begin_pending_scribe(self, meeting_id: str) -> asyncio.Event:
+        """書記処理の予約前・推論中を未反映状態として登録し、解除用トークンを返す（#36）。"""
+        done_event = asyncio.Event()
+        self._sync_waiters[meeting_id].add(done_event)
+        return done_event
+
+    def end_pending_scribe(self, meeting_id: str, token: asyncio.Event | None) -> None:
+        """begin_pending_scribe で登録した未反映状態を解除する（#36）。"""
+        if token is None:
+            return
+        waiters = self._sync_waiters.get(meeting_id)
+        if waiters is not None:
+            waiters.discard(token)
+            if not waiters:
+                self._sync_waiters.pop(meeting_id, None)
+        token.set()
+
     @asynccontextmanager
     async def track_sync_scribe(self, meeting_id: str) -> AsyncIterator[None]:
         """同期書記処理の実行中状態を追跡し、締め前待機の対象に含める（#32）。"""
-        done_event = asyncio.Event()
-        self._sync_waiters[meeting_id].add(done_event)
+        token = self.begin_pending_scribe(meeting_id)
         try:
             yield
         finally:
-            waiters = self._sync_waiters.get(meeting_id)
-            if waiters is not None:
-                waiters.discard(done_event)
-                if not waiters:
-                    self._sync_waiters.pop(meeting_id, None)
-            done_event.set()
+            self.end_pending_scribe(meeting_id, token)
 
     async def _execute_sync_scribe(
         self,
