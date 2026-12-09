@@ -230,6 +230,11 @@
         </div>
       </aside>
 
+      <!-- 締め処理（議事録確定）中ガードバナー -->
+      <aside id="summarizingGuardBanner" class="summarizing-guard-banner" role="status" aria-live="polite" hidden>
+        <span>⏳ 議事録を確定中です… 確定完了まで新規の発言登録やボード変更はできません。</span>
+      </aside>
+
       <!-- 左右サイドHUDコンテナ（左：アジェンダ＋文字起こし / 右：ライブ議論付箋カード） -->
       <div class="hud-side-columns">
         <!-- 左側余白：アジェンダ進行カード ＋ 直近の文字起こし（最新4件） -->
@@ -550,6 +555,9 @@
         <label for="manualContent">項目内容（必須）</label>
         <input id="manualContent" name="content" type="text" required placeholder="例：納期は12月20日で確定">
       </div>
+      <p id="addBoardSummarizingNotice" class="field-hint summarizing-inline-notice" role="status" aria-live="polite" hidden>
+        ⏳ 議事録を確定中です… 入力内容は保持されます。確定に失敗して進行中に戻った場合はこのまま再送できます。
+      </p>
       <div class="dialog-buttons">
         <button id="submitBoardItemBtn" type="submit" class="btn-primary">追加する</button>
         <button id="cancelAddBoardBtn" type="button" class="btn-ghost-light">キャンセル</button>

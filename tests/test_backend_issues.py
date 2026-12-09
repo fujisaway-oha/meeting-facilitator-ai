@@ -1439,5 +1439,111 @@ class TestIssue32SyncScribeSummarizeGuard(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestIssue34RejectInputDuringSummarize(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue34検証案件", "テスト社")
+        self.meeting = db.create_meeting(
+            project_id=project["id"],
+            title="締め中入力拒否テスト会議",
+            agenda="確定中ガード",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = self.meeting["meeting"]["id"]
+        self.coordinator = scribe_queue.MeetingScribeCoordinator()
+
+    async def asyncTearDown(self) -> None:
+        await self.coordinator.wait_for_meeting(self.meeting_id, timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_summarizing_context_tracks_state_rejects_duplicate_and_always_resets(self) -> None:
+        self.assertFalse(self.coordinator.is_summarizing(self.meeting_id))
+
+        async with self.coordinator.summarizing(self.meeting_id):
+            self.assertTrue(self.coordinator.is_summarizing(self.meeting_id))
+            with self.assertRaises(scribe_queue.MeetingSummarizingError):
+                async with self.coordinator.summarizing(self.meeting_id):
+                    pass
+            # 重複が拒否された後も外側の締め中状態は維持されること
+            self.assertTrue(self.coordinator.is_summarizing(self.meeting_id))
+
+        self.assertFalse(self.coordinator.is_summarizing(self.meeting_id))
+
+        # 例外終了時も finally で必ず解除されること
+        with self.assertRaises(RuntimeError):
+            async with self.coordinator.summarizing(self.meeting_id):
+                self.assertTrue(self.coordinator.is_summarizing(self.meeting_id))
+                raise RuntimeError("summarizer failed")
+
+        self.assertFalse(self.coordinator.is_summarizing(self.meeting_id))
+
+    async def test_prior_sync_scribe_still_waits_and_completes_while_summarizing_active(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        orig_run_scribe = agents.run_scribe
+
+        def _held_mock_scribe(
+            meeting_id,
+            agenda,
+            utterances,
+            current_board,
+            model,
+            use_mock,
+            agenda_state,
+            latest_utterance,
+        ):
+            started.set()
+            release.wait(timeout=3.0)
+            return orig_run_scribe(
+                meeting_id,
+                agenda,
+                utterances,
+                current_board,
+                model,
+                True,
+                agenda_state,
+                latest_utterance,
+            )
+
+        u = db.add_utterance(self.meeting_id, "公開日は六月三日に決定", "参加者", "manual")
+        with mock.patch.object(agents, "run_scribe", side_effect=_held_mock_scribe):
+            sync_task = asyncio.create_task(
+                self.coordinator.run_sync_scribe(
+                    meeting_id=self.meeting_id,
+                    utterance=u,
+                    model=None,
+                    use_mock=True,
+                )
+            )
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+
+            async def _wait_in_summarize() -> None:
+                async with self.coordinator.summarizing(self.meeting_id):
+                    self.assertTrue(self.coordinator.is_summarizing(self.meeting_id))
+                    await self.coordinator.ensure_ready_for_summarize(self.meeting_id, timeout=5.0)
+
+            wait_task = asyncio.create_task(_wait_in_summarize())
+            await asyncio.sleep(0.02)
+            self.assertFalse(wait_task.done())
+            self.assertTrue(self.coordinator.is_summarizing(self.meeting_id))
+
+            release.set()
+            await sync_task
+            await wait_task
+
+        self.assertFalse(self.coordinator.is_summarizing(self.meeting_id))
+        detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(
+            [it["content"] for it in detail["board"]["decisions"]],
+            ["公開日は六月三日に決定"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
