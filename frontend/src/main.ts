@@ -23,6 +23,7 @@ import {
   resolveSelectedProjectId,
 } from "./lobby/lobbyFormState";
 import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
+import { computeMeetingEditUiState } from "./session/meetingEditState";
 import {
   ContinuousListeningController,
   buildVoiceFollowUpHint,
@@ -189,6 +190,7 @@ let lobbyMeetings: MeetingSummaryInfo[] = [];
 let lobbyStatusFilter: "all" | "active" | "completed" = "all";
 
 let currentMeeting: MeetingSummaryInfo | null = null;
+let meetingSummarizing = false;
 let currentProjectId = "";
 let currentMeetingId = "";
 let currentUtterances: Utterance[] = [];
@@ -221,7 +223,7 @@ function scheduleContinuousVoiceRestart(
   targetMeetingId: string,
   delayMs: number,
 ): void {
-  if (!listeningController.shouldAutoRestart()) return;
+  if (isCurrentMeetingLocked() || !listeningController.shouldAutoRestart()) return;
   meetingSession.clearTimer(continuousRestartTimer);
   continuousRestartTimer = meetingSession.scheduleTimer(
     sessionToken,
@@ -279,6 +281,12 @@ function applyMicButtonPhase(phase: MicControlPhase): void {
 
 function syncMicButtonUi(): void {
   applyMicButtonPhase(listeningController.computePhase());
+  if (isCurrentMeetingLocked()) {
+    const voiceTalkBtn = document.getElementById("voiceTalkBtn") as HTMLButtonElement | null;
+    if (voiceTalkBtn) {
+      voiceTalkBtn.disabled = true;
+    }
+  }
 }
 
 function updateResponseModeHint(): void {
@@ -303,6 +311,14 @@ function updateResponseModeHint(): void {
 
 function isCurrentMeetingCompleted(): boolean {
   return currentMeeting?.status === "completed";
+}
+
+function isCurrentMeetingSummarizing(): boolean {
+  return !isCurrentMeetingCompleted() && meetingSummarizing;
+}
+
+function isCurrentMeetingLocked(): boolean {
+  return computeMeetingEditUiState(isCurrentMeetingCompleted(), meetingSummarizing).inputsLocked;
 }
 
 function shouldUseMock(): boolean {
@@ -424,8 +440,16 @@ function setEchoGate(active: boolean): void {
 
 function applyMeetingEditableState(): void {
   const completed = isCurrentMeetingCompleted();
+  const summarizing = isCurrentMeetingSummarizing();
+  const editState = computeMeetingEditUiState(completed, summarizing);
+  const locked = editState.inputsLocked;
   listeningController.setCompleted(completed);
-  $<HTMLElement>("completedGuardBanner").hidden = !completed;
+  $<HTMLElement>("completedGuardBanner").hidden = !editState.showCompletedBanner;
+  $<HTMLElement>("summarizingGuardBanner").hidden = !editState.showSummarizingBanner;
+  $<HTMLElement>("addBoardSummarizingNotice").hidden = !editState.showSummarizingBanner;
+
+  const summarizeBtn = $<HTMLButtonElement>("summarizeBtn");
+  summarizeBtn.textContent = editState.summarizeButtonLabel;
 
   const lockControls: string[] = [
     "voiceTalkBtn",
@@ -434,6 +458,7 @@ function applyMeetingEditableState(): void {
     "summarizeBtn",
     "openAddBoardItemBtn",
     "liveAddBoardBtn",
+    "submitBoardItemBtn",
     "agendaStartBtn",
     "agendaPauseBtn",
     "agendaExtendBtn",
@@ -445,7 +470,7 @@ function applyMeetingEditableState(): void {
   for (const id of lockControls) {
     const el = document.getElementById(id) as HTMLButtonElement | HTMLInputElement | null;
     if (el) {
-      el.disabled = completed || (echoGateActive && id === "voiceTalkBtn");
+      el.disabled = locked || (echoGateActive && id === "voiceTalkBtn");
     }
   }
 
@@ -613,8 +638,12 @@ async function playFacilitatorVoice(
 }
 
 function openBoardItemModal(item?: BoardItem): void {
-  if (isCurrentMeetingCompleted()) {
-    showToast("完了済みの会議は編集できません。", "error");
+  const editState = computeMeetingEditUiState(
+    isCurrentMeetingCompleted(),
+    isCurrentMeetingSummarizing(),
+  );
+  if (editState.submitGuardMessage) {
+    showToast(editState.submitGuardMessage, "error");
     return;
   }
   const titleEl = $<HTMLHeadingElement>("addBoardDialogTitle");
@@ -640,7 +669,7 @@ function openBoardItemModal(item?: BoardItem): void {
 }
 
 async function deleteBoardItem(item: BoardItem): Promise<void> {
-  if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  if (!currentMeetingId || isCurrentMeetingLocked()) return;
   const sessionToken = meetingSession.currentToken;
   const targetMeetingId = currentMeetingId;
   try {
@@ -670,6 +699,7 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
   }
 
   const completed = isCurrentMeetingCompleted();
+  const summarizing = isCurrentMeetingSummarizing();
 
   for (const item of items) {
     const li = document.createElement("li");
@@ -695,6 +725,7 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
       editBtn.type = "button";
       editBtn.className = "btn-item-action";
       editBtn.textContent = "✏️";
+      editBtn.disabled = summarizing;
       editBtn.setAttribute("aria-label", `${item.content} を編集`);
       editBtn.addEventListener("click", () => openBoardItemModal(item));
 
@@ -702,6 +733,7 @@ function renderBoardCard(ulId: string, items: BoardItem[], emptyText: string): v
       delBtn.type = "button";
       delBtn.className = "btn-item-action btn-item-delete";
       delBtn.textContent = "🗑️";
+      delBtn.disabled = summarizing;
       delBtn.setAttribute("aria-label", `${item.content} を削除`);
       delBtn.addEventListener("click", () => deleteBoardItem(item));
 
@@ -912,7 +944,22 @@ function connectMeetingSocket(meetingId: string, sessionToken: number): void {
         if (msg.data.agenda_state) {
           applyAgendaState(msg.data.agenda_state as AgendaState);
         }
+      } else if (msg.event === "meeting.summarizing") {
+        meetingSummarizing = Boolean(msg.data?.summarizing);
+        if (meetingSummarizing) {
+          meetingSession.clearTimer(continuousRestartTimer);
+          continuousRestartTimer = null;
+          if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
+            try {
+              voiceTalkRecorder.stop();
+            } catch {
+              // ignore stop error when summarizing begins
+            }
+          }
+        }
+        applyMeetingEditableState();
       } else if (msg.event === "meeting.completed" && currentMeeting) {
+        meetingSummarizing = false;
         currentMeeting.status = "completed";
         if (typeof msg.data?.summary_markdown === "string") {
           currentMeeting.summary_markdown = msg.data.summary_markdown;
@@ -1797,7 +1844,7 @@ async function runAgendaCommand(
   endpoint: "start" | "next" | "pause-toggle" | "extend",
   body: Record<string, unknown> = {},
 ): Promise<void> {
-  if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+  if (!currentMeetingId || isCurrentMeetingLocked()) return;
   const sessionToken = meetingSession.currentToken;
   const targetMeetingId = currentMeetingId;
   const shouldSpeak = endpoint === "start" || endpoint === "next" || Boolean(body.speak);
@@ -1837,7 +1884,7 @@ async function runAgendaCommand(
 
       applyAgendaState(res.agenda_state);
       if (endpoint === "start") {
-        $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingCompleted();
+        $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingLocked();
       }
       if (endpoint === "pause-toggle") {
         showToast(res.is_paused ? "アジェンダタイマーを一時停止しました。" : "アジェンダタイマーを再開しました。", "info");
@@ -1881,7 +1928,7 @@ async function runAgendaCommand(
         avatar.setState("idle");
         syncMicButtonUi();
         if (endpoint === "start") {
-          $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingCompleted();
+          $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingLocked();
         }
         if (listeningController.shouldAutoRestart()) {
           scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 150);
@@ -2073,6 +2120,7 @@ function closeMeetingDialogs(): void {
 function clearMeetingDisplayState(): void {
   currentMeetingId = "";
   currentMeeting = null;
+  meetingSummarizing = false;
   currentUtterances = [];
   currentBoard = emptyBoard();
   currentAgendaState = null;
@@ -2151,6 +2199,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
   const { token: sessionToken, signal } = meetingSession.enterSession(meetingId);
   currentMeetingId = meetingId;
   currentMeeting = null;
+  meetingSummarizing = false;
   currentUtterances = [];
   currentBoard = emptyBoard();
   currentAgendaState = null;
@@ -2161,11 +2210,13 @@ async function selectMeeting(meetingId: string): Promise<void> {
     utterances: Utterance[];
     board: BoardMap;
     agenda_state?: AgendaState;
+    summarizing?: boolean;
   }>(`/api/meetings/${meetingId}`, { signal });
 
   if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
 
   currentMeeting = detail.meeting;
+  meetingSummarizing = Boolean(detail.summarizing);
   currentProjectId = detail.meeting.project_id;
   currentUtterances = detail.utterances;
   currentBoard = detail.board;
@@ -2258,7 +2309,7 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
 }
 
 async function startOrStopVoiceConversation(isAutoRestart = false): Promise<void> {
-  if (echoGateActive || isCurrentMeetingCompleted() || !currentMeetingId) return;
+  if (echoGateActive || isCurrentMeetingLocked() || !currentMeetingId) return;
 
   const hint = $<HTMLParagraphElement>("voiceTalkHint");
   const heardLine = $<HTMLParagraphElement>("userHeardText");
@@ -2540,6 +2591,7 @@ async function startOrStopVoiceConversation(isAutoRestart = false): Promise<void
         }
 
         if (res.is_summary && currentMeeting) {
+          meetingSummarizing = false;
           currentMeeting.status = "completed";
           currentMeeting.summary_markdown = res.markdown_report || "";
           applyMeetingEditableState();
@@ -3137,11 +3189,22 @@ function bindEvents(): void {
   $<HTMLButtonElement>("timeCheckBtn").addEventListener("click", () => triggerFacilitate(""));
 
   $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
-    if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+    if (!currentMeetingId || isCurrentMeetingLocked()) return;
     const sessionToken = meetingSession.currentToken;
     const targetMeetingId = currentMeetingId;
     hasStartedDialogue = true;
     localVoiceActionInFlight = true;
+    meetingSummarizing = true;
+    meetingSession.clearTimer(continuousRestartTimer);
+    continuousRestartTimer = null;
+    if (voiceTalkRecorder && voiceTalkRecorder.state === "recording") {
+      try {
+        voiceTalkRecorder.stop();
+      } catch {
+        // ignore stop error when starting summarize
+      }
+    }
+    applyMeetingEditableState();
     avatar.setState("thinking");
     try {
       const res = await apiJson<{
@@ -3163,6 +3226,7 @@ function bindEvents(): void {
 
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
 
+      meetingSummarizing = false;
       if (res.agenda_state) {
         applyAgendaState(res.agenda_state);
       }
@@ -3189,8 +3253,10 @@ function bindEvents(): void {
       }
     } catch (err) {
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
+      meetingSummarizing = false;
       localVoiceActionInFlight = false;
       avatar.setState("idle");
+      applyMeetingEditableState();
       showToast((err as Error).message, "error");
     }
   });
@@ -3201,7 +3267,15 @@ function bindEvents(): void {
   $<HTMLButtonElement>("cancelAddBoardBtn").addEventListener("click", () => addBoardDialog.close());
   $<HTMLFormElement>("addBoardForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!currentMeetingId || isCurrentMeetingCompleted()) return;
+    if (!currentMeetingId) return;
+    const editState = computeMeetingEditUiState(
+      isCurrentMeetingCompleted(),
+      isCurrentMeetingSummarizing(),
+    );
+    if (editState.submitGuardMessage) {
+      showToast(editState.submitGuardMessage, "error");
+      return;
+    }
     const sessionToken = meetingSession.currentToken;
     const targetMeetingId = currentMeetingId;
     const contentInput = $<HTMLInputElement>("manualContent");
@@ -3240,7 +3314,7 @@ function bindEvents(): void {
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
       showToast((err as Error).message, "error");
     } finally {
-      submitBtn.disabled = false;
+      submitBtn.disabled = isCurrentMeetingLocked();
     }
   });
 

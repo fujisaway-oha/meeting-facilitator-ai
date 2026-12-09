@@ -32,6 +32,10 @@ class ScribeNotReadyError(RuntimeError):
         self.failed_count = failed_count
 
 
+class MeetingSummarizingError(RuntimeError):
+    """会議の締め処理（議事録確定）が進行中のため新規入力・変更を受け付けられない場合のエラー（#34）。"""
+
+
 @dataclass
 class _QueuedScribeItem:
     utterance: dict[str, Any]
@@ -112,6 +116,7 @@ class MeetingScribeCoordinator:
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._flush_events: dict[str, asyncio.Event] = {}
         self._sync_waiters: dict[str, set[asyncio.Event]] = defaultdict(set)
+        self._summarizing_meetings: set[str] = set()
         self._failed_items: dict[str, list[_QueuedScribeItem]] = defaultdict(list)
         self._last_errors: dict[str, str] = {}
         self._foreground_count = 0
@@ -137,6 +142,20 @@ class MeetingScribeCoordinator:
         active = 1 if self._active_items.get(meeting_id) is not None else 0
         sync_active = len(self._sync_waiters.get(meeting_id, ()))
         return queued + active + sync_active
+
+    def is_summarizing(self, meeting_id: str) -> bool:
+        return meeting_id in self._summarizing_meetings
+
+    @asynccontextmanager
+    async def summarizing(self, meeting_id: str) -> AsyncIterator[None]:
+        """会議の締め処理中フラグを管理し、重複確定や確定中の新規入力を防ぐ（#34）。"""
+        if meeting_id in self._summarizing_meetings:
+            raise MeetingSummarizingError("現在、議事録を確定中です。完了までしばらくお待ちください。")
+        self._summarizing_meetings.add(meeting_id)
+        try:
+            yield
+        finally:
+            self._summarizing_meetings.discard(meeting_id)
 
     @asynccontextmanager
     async def track_sync_scribe(self, meeting_id: str) -> AsyncIterator[None]:

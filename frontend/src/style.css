@@ -1174,6 +1174,39 @@ h1, h2, h3, p {
   font-size: 0.78rem;
 }
 
+.summarizing-guard-banner {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: center;
+  pointer-events: auto;
+  align-self: center;
+  inline-size: min(760px, 100%);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: safe center;
+  justify-content: center;
+  gap: 0.6rem;
+  background: #f0fdfa;
+  border: 1px solid #0d9488;
+  color: #115e59;
+  border-radius: 12px;
+  padding: 0.55rem 0.9rem;
+  font-size: 0.84rem;
+  font-weight: 700;
+  backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-soft);
+}
+
+.summarizing-inline-notice {
+  margin-top: 0.25rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  background: #f0fdfa;
+  border: 1px solid #5eead4;
+  color: #115e59;
+  font-weight: 600;
+}
+
 /* =========================================================
    左右サイドカラム（左：アジェンダ＋文字起こし / 右：ライブ付箋カード）
    ========================================================= */
