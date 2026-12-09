@@ -291,8 +291,8 @@ def api_create_project(body: CreateProjectRequest) -> dict[str, Any]:
 
 
 @app.get("/api/meetings", dependencies=[Depends(auth.require_auth)])
-def api_list_meetings(project_id: str | None = None) -> dict[str, Any]:
-    return {"meetings": db.list_meetings(project_id)}
+def api_list_meetings(project_id: str | None = None, status: str | None = None) -> dict[str, Any]:
+    return {"meetings": db.list_meetings(project_id, status=status)}
 
 
 @app.post("/api/meetings", dependencies=[Depends(auth.require_auth)])
@@ -330,6 +330,20 @@ def api_get_meeting(meeting_id: str) -> dict[str, Any]:
         return detail
     except KeyError:
         raise HTTPException(status_code=404, detail="会議が見つかりません。")
+
+
+@app.delete("/api/meetings/{meeting_id}", dependencies=[Depends(auth.require_auth)])
+def api_delete_meeting(meeting_id: str) -> dict[str, Any]:
+    if scribe_coordinator.is_summarizing(meeting_id):
+        raise HTTPException(status_code=409, detail="現在、議事録を確定中のため破棄できません。")
+    try:
+        db.delete_active_meeting(meeting_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    scribe_coordinator.discard_meeting(meeting_id)
+    return {"deleted": True, "meeting_id": meeting_id}
 
 
 # --- Utterances & Whisper Audio ---

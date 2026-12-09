@@ -183,6 +183,16 @@ class MeetingScribeCoordinator:
         finally:
             self.end_pending_scribe(meeting_id, token)
 
+    def discard_meeting(self, meeting_id: str) -> None:
+        """破棄された会議に紐づく未処理書記キュー・失敗状態を片付ける。"""
+        for remaining_item in self._queues.pop(meeting_id, []):
+            remaining_item.done_event.set()
+        self._failed_items.pop(meeting_id, None)
+        self._last_errors.pop(meeting_id, None)
+        flush_evt = self._flush_events.get(meeting_id)
+        if flush_evt is not None:
+            flush_evt.set()
+
     async def _execute_sync_scribe(
         self,
         *,
@@ -194,7 +204,14 @@ class MeetingScribeCoordinator:
         record_failure: bool,
     ) -> dict[str, Any]:
         async with self.get_lock(meeting_id):
-            detail = db.get_meeting_detail(meeting_id)
+            try:
+                detail = db.get_meeting_detail(meeting_id)
+            except KeyError:
+                logger.info(
+                    "Skipping sync scribe because meeting was deleted (meeting_id=%s)",
+                    meeting_id,
+                )
+                return {c: [] for c in db.CATEGORIES}
             if detail["meeting"].get("status") == "completed":
                 logger.info(
                     "Skipping sync scribe because meeting is completed (meeting_id=%s)",
@@ -235,7 +252,14 @@ class MeetingScribeCoordinator:
                         self._last_errors[meeting_id] = str(exc)
                 raise
 
-            latest = db.get_meeting_detail(meeting_id)
+            try:
+                latest = db.get_meeting_detail(meeting_id)
+            except KeyError:
+                logger.info(
+                    "Skipping delayed sync scribe board update because meeting was deleted (meeting_id=%s)",
+                    meeting_id,
+                )
+                return {c: [] for c in db.CATEGORIES}
             if latest["meeting"].get("status") == "completed":
                 logger.info(
                     "Skipping delayed sync scribe board update because meeting is completed (meeting_id=%s)",

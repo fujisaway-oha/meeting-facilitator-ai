@@ -1671,5 +1671,90 @@ class TestIssue36AudioEnqueueBeforeBroadcast(unittest.IsolatedAsyncioTestCase):
         self.assertIn("公開日は六月三日に決定", decisions_section)
 
 
+class TestActiveMeetingDiscardAndCompletedHistory(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        self.project = db.create_project("未完了破棄検証案件", "テスト社")
+        self.coordinator = scribe_queue.MeetingScribeCoordinator()
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_delete_active_meeting_cascades_and_blocks_completed_meeting(self) -> None:
+        completed_meeting = db.create_meeting(
+            project_id=self.project["id"],
+            title="確定済み会議",
+            agenda="議題1",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        completed_id = completed_meeting["meeting"]["id"]
+        db.upsert_manual_board_item(
+            meeting_id=completed_id,
+            category="undecided",
+            content="確定済みの持ち越し課題",
+            is_locked=True,
+        )
+        db.complete_meeting_summary(completed_id, "# 確定議事録\n")
+
+        active_meeting = db.create_meeting(
+            project_id=self.project["id"],
+            title="途中破棄対象会議",
+            agenda="1. 確認",
+            duration_minutes=30,
+            carry_over=False,
+            agenda_items=[{"title": "確認", "allocated_minutes": 10, "goal": "合意"}],
+        )
+        active_id = active_meeting["meeting"]["id"]
+        u = db.add_utterance(active_id, "テスト発言", "参加者", "manual")
+        db.upsert_manual_board_item(
+            meeting_id=active_id,
+            category="undecided",
+            content="未完了会議の一時項目",
+            is_locked=True,
+        )
+
+        # list_meetings(status="completed") は完了済みのみ返す
+        completed_list = db.list_meetings(status="completed")
+        self.assertEqual([m["id"] for m in completed_list], [completed_id])
+
+        # 新規会議作成の carry_over は未完了会議を無視し、最新の完了済み会議から引き継ぐ
+        next_meeting = db.create_meeting(
+            project_id=self.project["id"],
+            title="次回打ち合わせ",
+            agenda="",
+            duration_minutes=30,
+            carry_over=True,
+        )
+        next_id = next_meeting["meeting"]["id"]
+        next_detail = db.get_meeting_detail(next_id)
+        self.assertEqual(
+            [it["content"] for it in next_detail["board"]["undecided"]],
+            ["確定済みの持ち越し課題"],
+        )
+
+        # discard_meeting ＋ delete_active_meeting で進行中会議とその関連データが削除される
+        self.coordinator._failed_items[active_id].append(
+            scribe_queue._QueuedScribeItem(utterance=u, model=None, use_mock=True)
+        )
+        self.coordinator._last_errors[active_id] = "dummy error"
+        self.coordinator.discard_meeting(active_id)
+        self.assertEqual(self.coordinator.failed_count(active_id), 0)
+
+        self.assertTrue(db.delete_active_meeting(active_id))
+        with self.assertRaises(KeyError):
+            db.get_meeting_detail(active_id)
+        with self.assertRaises(KeyError):
+            db.delete_active_meeting(active_id)
+
+        # 完了済み会議は削除できない
+        with self.assertRaises(ValueError):
+            db.delete_active_meeting(completed_id)
+
+
 if __name__ == "__main__":
     unittest.main()

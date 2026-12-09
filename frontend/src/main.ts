@@ -15,7 +15,12 @@ import {
   Hybrid3DAvatarRenderer,
   type AnnouncerPresetId,
   type AvatarRenderMode,
+  type AvatarState,
 } from "./avatar/AvatarRenderer";
+import {
+  CONTEXTUAL_THINKING_STATUS,
+  resolveAvatarStatusBadge,
+} from "./avatar/avatarStatusPresentation";
 import {
   buildLobbyAgendaTemplate,
   computeLobbyAgendaTotalSummary,
@@ -159,10 +164,26 @@ function $<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
+let currentAvatarRenderState: AvatarState = "idle";
+let currentAvatarCustomLabel: string | undefined;
+
+function renderAvatarStatePill(state: AvatarState, customLabel?: string): void {
+  const pill = document.getElementById("avatarStatePill");
+  if (!pill) return;
+  const badge = resolveAvatarStatusBadge(state, {
+    completed: isCurrentMeetingCompleted(),
+    customLabel,
+  });
+  pill.textContent = badge.label;
+  pill.dataset.state = badge.state;
+  pill.classList.toggle("is-pulsing", badge.pulsing);
+}
+
 const avatar = new Hybrid3DAvatarRenderer(
   (label, state) => {
-    const pill = document.getElementById("avatarStatePill");
-    if (pill) pill.textContent = label;
+    currentAvatarRenderState = state;
+    currentAvatarCustomLabel = label;
+    renderAvatarStatePill(state, label);
     updateHintVisibility(state);
   },
   (activeMode) => {
@@ -184,10 +205,11 @@ let soundEnabled = true;
 let echoGateActive = false;
 let avatarMounted = false;
 let hasStartedDialogue = false;
+let emptyAgendaGreetingStarted = false;
 let localVoiceActionInFlight = false;
 
 let lobbyMeetings: MeetingSummaryInfo[] = [];
-let lobbyStatusFilter: "all" | "active" | "completed" = "all";
+let pendingLeaveProjectId: string | undefined = undefined;
 
 let currentMeeting: MeetingSummaryInfo | null = null;
 let meetingSummarizing = false;
@@ -479,7 +501,8 @@ function applyMeetingEditableState(): void {
   }
   syncMicButtonUi();
 
-  updateHintVisibility("idle");
+  renderAvatarStatePill(currentAvatarRenderState, currentAvatarCustomLabel);
+  updateHintVisibility(currentAvatarRenderState);
   renderBoard(currentBoard);
   renderAgendaHud();
   renderAgendaDrawer();
@@ -936,6 +959,9 @@ function connectMeetingSocket(meetingId: string, sessionToken: number): void {
       } else if (msg.event === "agenda.updated" && msg.data?.agenda_state) {
         applyAgendaState(msg.data.agenda_state as AgendaState);
       } else if (msg.event === "avatar.state" && msg.data?.state && !echoGateActive) {
+        if (localVoiceActionInFlight && msg.data.state === "thinking") {
+          return;
+        }
         avatar.setState(msg.data.state);
       } else if (msg.event === "facilitator.speak" && msg.data && !localVoiceActionInFlight) {
         if (msg.data.spoken_message) {
@@ -1365,27 +1391,14 @@ function formatDateTime(iso: string): string {
 
 function renderLobbyMeetings(): void {
   const projectFilter = $<HTMLSelectElement>("lobbyFilterProjectSelect").value;
-  const projectFiltered = projectFilter
-    ? lobbyMeetings.filter((m) => m.project_id === projectFilter)
-    : lobbyMeetings;
+  const visible = (
+    projectFilter ? lobbyMeetings.filter((m) => m.project_id === projectFilter) : lobbyMeetings
+  ).filter((m) => m.status === "completed");
 
-  const activeCount = projectFiltered.filter((m) => m.status !== "completed").length;
-  const completedCount = projectFiltered.filter((m) => m.status === "completed").length;
-
-  $<HTMLButtonElement>("filterAllBtn").textContent = `すべて (${projectFiltered.length})`;
-  $<HTMLButtonElement>("filterActiveBtn").textContent = `🟢 進行中 (${activeCount})`;
-  $<HTMLButtonElement>("filterCompletedBtn").textContent = `⚪ 完了済み (${completedCount})`;
-
-  for (const btnId of ["filterAllBtn", "filterActiveBtn", "filterCompletedBtn"]) {
-    const btn = $<HTMLButtonElement>(btnId);
-    btn.setAttribute("aria-pressed", String(btn.dataset.status === lobbyStatusFilter));
+  const countBadge = document.getElementById("lobbyCompletedCountBadge");
+  if (countBadge) {
+    countBadge.textContent = `確定済み ${visible.length}件`;
   }
-
-  const visible = projectFiltered.filter((m) => {
-    if (lobbyStatusFilter === "active") return m.status !== "completed";
-    if (lobbyStatusFilter === "completed") return m.status === "completed";
-    return true;
-  });
 
   const list = $<HTMLUListElement>("lobbyMeetingList");
   list.replaceChildren();
@@ -1393,7 +1406,8 @@ function renderLobbyMeetings(): void {
   if (visible.length === 0) {
     const emptyLi = document.createElement("li");
     emptyLi.className = "lobby-empty";
-    emptyLi.textContent = "該当する会議はありません。左のフォームから新しい会議を作成できます。";
+    emptyLi.textContent =
+      "確定済みの議事録はまだありません。左のフォームから新しい会議を始め、「会議を締める」で保存できます。";
     list.appendChild(emptyLi);
     return;
   }
@@ -1480,7 +1494,7 @@ function renderLobbyMeetings(): void {
 async function loadLobbyData(preferredProjectId?: string): Promise<void> {
   const [{ projects }, { meetings }] = await Promise.all([
     apiJson<{ projects: ProjectInfo[] }>("/api/projects"),
-    apiJson<{ meetings: MeetingSummaryInfo[] }>("/api/meetings"),
+    apiJson<{ meetings: MeetingSummaryInfo[] }>("/api/meetings?status=completed"),
   ]);
 
   lobbyMeetings = meetings;
@@ -1620,10 +1634,6 @@ function renderAgendaHud(): void {
   const card = document.getElementById("hudAgendaCard") as HTMLElement | null;
   if (!card) return;
   const state = currentAgendaState;
-  if (!state || state.total_count === 0) {
-    card.hidden = true;
-    return;
-  }
   card.hidden = false;
 
   const stepBadge = $<HTMLSpanElement>("agendaStepBadge");
@@ -1639,6 +1649,32 @@ function renderAgendaHud(): void {
   const nextPreviewEl = $<HTMLParagraphElement>("agendaNextPreview");
 
   const completed = isCurrentMeetingCompleted();
+  if (!state || state.total_count === 0) {
+    card.dataset.urgency = "idle";
+    stepBadge.textContent = "議題未設定";
+    const started = emptyAgendaGreetingStarted || currentUtterances.length > 0;
+    titleEl.textContent = completed
+      ? "会議完了（アジェンダ未設定）"
+      : started
+        ? "フリー進行（アジェンダ未設定）"
+        : "アジェンダ未設定";
+    goalEl.hidden = true;
+    progressBar.hidden = true;
+    timeRemEl.textContent = completed
+      ? "会議完了（フリー進行）"
+      : started
+        ? "進行中（フリー進行）"
+        : "開始待機中（フリー進行）";
+    timeAllocEl.textContent = `予定 ${currentMeeting?.duration_minutes || 45}分`;
+    startBtn.hidden = completed || started;
+    startBtn.textContent = "▶ 会議を開始（アバター案内）";
+    startBtn.disabled = isCurrentMeetingLocked();
+    runningBox.hidden = true;
+    nextPreviewEl.hidden = true;
+    return;
+  }
+
+  progressBar.hidden = false;
   const cur = state.current_item;
   const nextItem = state.next_item;
 
@@ -1851,10 +1887,20 @@ async function runAgendaCommand(
     if (shouldSpeak) {
       hasStartedDialogue = true;
       localVoiceActionInFlight = true;
-      avatar.setState("thinking");
+      const statusCfg =
+        endpoint === "start"
+          ? CONTEXTUAL_THINKING_STATUS.openingGreeting
+          : CONTEXTUAL_THINKING_STATUS.agendaNext;
+      const hintEl = document.getElementById("voiceTalkHint");
+      if (hintEl) {
+        hintEl.textContent = statusCfg.hint;
+      }
+      avatar.setState("thinking", statusCfg.badge);
       if (endpoint === "start") {
         listeningController.enableHandsFreeSession();
-        $<HTMLButtonElement>("agendaStartBtn").disabled = true;
+        const startBtn = $<HTMLButtonElement>("agendaStartBtn");
+        startBtn.disabled = true;
+        startBtn.textContent = CONTEXTUAL_THINKING_STATUS.openingGreeting.badge;
       }
     }
     try {
@@ -1928,7 +1974,7 @@ async function runAgendaCommand(
         avatar.setState("idle");
         syncMicButtonUi();
         if (endpoint === "start") {
-          $<HTMLButtonElement>("agendaStartBtn").disabled = isCurrentMeetingLocked();
+          renderAgendaHud();
         }
         if (listeningController.shouldAutoRestart()) {
           scheduleContinuousVoiceRestart(sessionToken, targetMeetingId, 150);
@@ -2108,6 +2154,7 @@ function closeMeetingDialogs(): void {
     "logDrawer",
     "settingsDrawer",
     "agendaDrawer",
+    "leaveMeetingDialog",
   ];
   for (const id of dialogIds) {
     const dlg = document.getElementById(id) as HTMLDialogElement | null;
@@ -2121,6 +2168,11 @@ function clearMeetingDisplayState(): void {
   currentMeetingId = "";
   currentMeeting = null;
   meetingSummarizing = false;
+  pendingLeaveProjectId = undefined;
+  emptyAgendaGreetingStarted = false;
+  currentAvatarRenderState = "idle";
+  currentAvatarCustomLabel = undefined;
+  renderAvatarStatePill("idle");
   currentUtterances = [];
   currentBoard = emptyBoard();
   currentAgendaState = null;
@@ -2241,10 +2293,25 @@ async function selectMeeting(meetingId: string): Promise<void> {
   connectMeetingSocket(meetingId, sessionToken);
 }
 
-async function speakStartupGreeting(meetingId: string): Promise<void> {
+async function speakStartupGreeting(
+  meetingId: string,
+  options: { fromStartButton?: boolean } = {},
+): Promise<void> {
   const sessionToken = meetingSession.currentToken;
-  if (!meetingId || isCurrentMeetingCompleted() || !meetingSession.isCurrent(sessionToken, meetingId)) return;
+  if (!meetingId || isCurrentMeetingLocked() || !meetingSession.isCurrent(sessionToken, meetingId)) return;
+  const fromStartButton = Boolean(options.fromStartButton);
   localVoiceActionInFlight = true;
+  if (fromStartButton) {
+    listeningController.enableHandsFreeSession();
+    const startBtn = $<HTMLButtonElement>("agendaStartBtn");
+    startBtn.disabled = true;
+    startBtn.textContent = CONTEXTUAL_THINKING_STATUS.openingGreeting.badge;
+  }
+  const hintEl = document.getElementById("voiceTalkHint");
+  if (hintEl) {
+    hintEl.textContent = CONTEXTUAL_THINKING_STATUS.openingGreeting.hint;
+  }
+  avatar.setState("thinking", CONTEXTUAL_THINKING_STATUS.openingGreeting.badge);
   try {
     const res = await apiJson<{
       skipped?: boolean;
@@ -2261,8 +2328,15 @@ async function speakStartupGreeting(meetingId: string): Promise<void> {
     if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
     if (res.skipped || !res.spoken_message) {
       localVoiceActionInFlight = false;
+      avatar.setState("idle");
       syncMicButtonUi();
+      if (fromStartButton) renderAgendaHud();
       return;
+    }
+    if (fromStartButton) {
+      hasStartedDialogue = true;
+      emptyAgendaGreetingStarted = true;
+      renderAgendaHud();
     }
     await playFacilitatorVoice(
       res.spoken_message,
@@ -2278,11 +2352,15 @@ async function speakStartupGreeting(meetingId: string): Promise<void> {
       sessionToken,
       meetingId,
     );
-  } catch {
-    if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
+  } catch (err) {
+    if (!meetingSession.isCurrent(sessionToken, meetingId) || isAbortError(err)) return;
     localVoiceActionInFlight = false;
     avatar.setState("idle");
     syncMicButtonUi();
+    if (fromStartButton) {
+      renderAgendaHud();
+      showToast((err as Error).message, "error");
+    }
     if (listeningController.shouldAutoRestart()) {
       scheduleContinuousVoiceRestart(sessionToken, meetingId, 150);
     }
@@ -2293,6 +2371,7 @@ async function enterMeetingStage(meetingId: string): Promise<void> {
   stopActiveAudioAndSockets();
   closeMeetingDialogs();
   hasStartedDialogue = false;
+  emptyAgendaGreetingStarted = false;
   $<HTMLElement>("authView").hidden = true;
   $<HTMLElement>("lobbyView").hidden = true;
   $<HTMLElement>("appView").hidden = false;
@@ -2488,13 +2567,13 @@ async function startOrStopVoiceConversation(isAutoRestart = false): Promise<void
       hasStartedDialogue = true;
       localVoiceActionInFlight = true;
       listeningController.setInFlightVoiceRequest(true);
-      avatar.setState("thinking");
+      avatar.setState("thinking", CONTEXTUAL_THINKING_STATUS.voiceProcessing.badge);
       syncMicButtonUi();
       hint.hidden = false;
       hint.textContent =
         currentResponseMode === "always"
-          ? "🧠 Whisperで音声認識 ＆ AI返答を作成中..."
-          : "🎧 Whisperで音声認識中...（通常会話は記録／名前呼び時は回答）";
+          ? "🧠 音声認識 ＆ AI返答を作成中..."
+          : CONTEXTUAL_THINKING_STATUS.voiceProcessing.hint;
 
       const expectReply = listeningController.isFollowUpWindowActive(Date.now());
       const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
@@ -2711,13 +2790,6 @@ function bindEvents(): void {
   });
 
   $<HTMLSelectElement>("lobbyFilterProjectSelect").addEventListener("change", renderLobbyMeetings);
-  for (const btnId of ["filterAllBtn", "filterActiveBtn", "filterCompletedBtn"]) {
-    $<HTMLButtonElement>(btnId).addEventListener("click", (e) => {
-      const target = e.currentTarget as HTMLButtonElement;
-      lobbyStatusFilter = (target.dataset.status as "all" | "active" | "completed") || "all";
-      renderLobbyMeetings();
-    });
-  }
 
   document.querySelectorAll<HTMLInputElement>('input[name="duration_minutes"]').forEach((radio) => {
     radio.addEventListener("change", updateLobbyAgendaTotal);
@@ -2888,12 +2960,81 @@ function bindEvents(): void {
   $<HTMLButtonElement>("lobbyLogoutBtn").addEventListener("click", handleLogout);
   $<HTMLButtonElement>("logoutBtn").addEventListener("click", handleLogout);
 
-  // SCR-03: ロビー戻り導線
+  // SCR-03: ロビー戻り導線（未完了会議は破棄確認）
+  const leaveMeetingDialog = $<HTMLDialogElement>("leaveMeetingDialog");
+  const confirmLeaveBtn = $<HTMLButtonElement>("confirmLeaveMeetingBtn");
+  const cancelLeaveBtn = $<HTMLButtonElement>("cancelLeaveMeetingBtn");
+
   const goBackToLobby = (preferredProjectId?: string) => {
     const settingsDrawer = $<HTMLDialogElement>("settingsDrawer");
     if (settingsDrawer.open) settingsDrawer.close();
-    enterLobbyView(preferredProjectId);
+    if (!currentMeetingId || isCurrentMeetingCompleted()) {
+      void enterLobbyView(preferredProjectId);
+      return;
+    }
+    if (isCurrentMeetingSummarizing()) {
+      showToast("現在、議事録を確定中です。確定完了までお待ちください。", "error");
+      return;
+    }
+    pendingLeaveProjectId = preferredProjectId;
+    leaveMeetingDialog.showModal();
   };
+
+  cancelLeaveBtn.addEventListener("click", () => {
+    pendingLeaveProjectId = undefined;
+    leaveMeetingDialog.close();
+  });
+
+  confirmLeaveBtn.addEventListener("click", async () => {
+    const targetMeetingId = currentMeetingId;
+    const nextProjectId = pendingLeaveProjectId;
+    if (!targetMeetingId) {
+      leaveMeetingDialog.close();
+      await enterLobbyView(nextProjectId);
+      return;
+    }
+    confirmLeaveBtn.disabled = true;
+    cancelLeaveBtn.disabled = true;
+    stopActiveAudioAndSockets();
+    try {
+      try {
+        await apiJson<{ deleted: boolean }>(`/api/meetings/${targetMeetingId}`, {
+          method: "DELETE",
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes("見つかりません")) {
+          throw err;
+        }
+      }
+      pendingLeaveProjectId = undefined;
+      leaveMeetingDialog.close();
+      showToast("未完了の会議を破棄してロビーへ戻りました。", "info");
+      await enterLobbyView(nextProjectId);
+    } catch (err) {
+      showToast((err as Error).message, "error");
+      try {
+        await selectMeeting(targetMeetingId);
+      } catch {
+        // ignore recovery failure
+      }
+    } finally {
+      confirmLeaveBtn.disabled = false;
+      cancelLeaveBtn.disabled = false;
+    }
+  });
+
+  window.addEventListener("beforeunload", (event) => {
+    if (
+      !$<HTMLElement>("appView").hidden &&
+      Boolean(currentMeetingId) &&
+      !isCurrentMeetingCompleted()
+    ) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+
   $<HTMLButtonElement>("backToLobbyBtn").addEventListener("click", () => goBackToLobby());
   $<HTMLButtonElement>("drawerBackToLobbyBtn").addEventListener("click", () => goBackToLobby());
   $<HTMLButtonElement>("bannerCreateNextBtn").addEventListener("click", () =>
@@ -2948,7 +3089,11 @@ function bindEvents(): void {
   });
 
   $<HTMLButtonElement>("agendaStartBtn").addEventListener("click", () => {
-    void runAgendaCommand("start", { speak: true });
+    if (currentAgendaState && currentAgendaState.total_count > 0) {
+      void runAgendaCommand("start", { speak: true });
+    } else if (currentMeetingId) {
+      void speakStartupGreeting(currentMeetingId, { fromStartButton: true });
+    }
   });
   $<HTMLButtonElement>("agendaPauseBtn").addEventListener("click", () => {
     void runAgendaCommand("pause-toggle");
@@ -3149,7 +3294,11 @@ function bindEvents(): void {
     const targetMeetingId = currentMeetingId;
     hasStartedDialogue = true;
     localVoiceActionInFlight = true;
-    avatar.setState("thinking");
+    const hintEl = document.getElementById("voiceTalkHint");
+    if (hintEl) {
+      hintEl.textContent = CONTEXTUAL_THINKING_STATUS.facilitate.hint;
+    }
+    avatar.setState("thinking", CONTEXTUAL_THINKING_STATUS.facilitate.badge);
     try {
       const res = await apiJson<{
         spoken_message: string;
@@ -3213,7 +3362,11 @@ function bindEvents(): void {
       }
     }
     applyMeetingEditableState();
-    avatar.setState("thinking");
+    const hintEl = document.getElementById("voiceTalkHint");
+    if (hintEl) {
+      hintEl.textContent = CONTEXTUAL_THINKING_STATUS.summarize.hint;
+    }
+    avatar.setState("thinking", CONTEXTUAL_THINKING_STATUS.summarize.badge);
     try {
       const res = await apiJson<{
         spoken_closing: string;

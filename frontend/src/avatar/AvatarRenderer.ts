@@ -36,10 +36,10 @@ export interface AvatarRenderer {
 }
 
 export const AVATAR_STATE_LABELS: Record<AvatarState, string> = {
-  idle: "待機中（傾聴モード）",
-  listening: "🎤 聞き取り中...",
-  thinking: "🧠 論点を整理中...",
-  speaking: "🔊 AIファシリテーター発話中",
+  idle: "⏸️ 待機中",
+  listening: "🎙️ 聞き取り中...",
+  thinking: "🧠 論点整理・回答準備中...",
+  speaking: "🔊 発話中",
 };
 
 export const ACTIVE_AVATAR_MODE_LABELS: Record<ActiveAvatarMode, string> = {

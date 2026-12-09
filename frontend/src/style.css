@@ -1134,7 +1134,32 @@ h1, h2, h3, p {
 }
 
 .chip-brand { background: #ffedd5; color: #9a3412; border: 1px solid rgba(234, 88, 12, 0.28); }
-.chip-state { background: #ccfbf1; color: #115e59; border: 1px solid rgba(13, 148, 136, 0.28); }
+.chip-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid rgba(100, 116, 139, 0.28);
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+.chip-state.is-pulsing::before {
+  content: "";
+  inline-size: 0.48rem;
+  block-size: 0.48rem;
+  border-radius: 999px;
+  background: currentColor;
+  animation: avatarStatePulse 1.2s ease-in-out infinite;
+}
+.chip-state[data-state="idle"] { background: #f1f5f9; color: #475569; border-color: rgba(100, 116, 139, 0.3); }
+.chip-state[data-state="listening"] { background: #ccfbf1; color: #0f766e; border-color: rgba(13, 148, 136, 0.38); }
+.chip-state[data-state="thinking"] { background: #fef3c7; color: #b45309; border-color: rgba(217, 119, 6, 0.38); }
+.chip-state[data-state="speaking"] { background: #dbeafe; color: #1d4ed8; border-color: rgba(37, 99, 235, 0.38); }
+.chip-state[data-state="completed"] { background: #e2e8f0; color: #334155; border-color: rgba(100, 116, 139, 0.4); }
+@keyframes avatarStatePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.38; transform: scale(0.76); }
+}
 .badge-ok   { background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; }
 .badge-warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
 
@@ -2294,6 +2319,8 @@ textarea {
 .btn-full { inline-size: 100%; }
 .btn-primary { background: var(--primary); color: #ffffff; }
 .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+.btn-danger-solid { background: var(--danger); color: #ffffff; }
+.btn-danger-solid:hover:not(:disabled) { filter: brightness(0.92); }
 .btn-ghost-light { background: #faf3e8; border-color: var(--border-soft); color: var(--ink-primary); }
 .btn-ghost-light:hover:not(:disabled) { background: #eadbc9; }
 
