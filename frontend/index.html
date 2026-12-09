@@ -8,15 +8,15 @@
   <script type="module" src="/src/main.ts"></script>
 </head>
 <body>
-  <!-- SCR-01: パスコード認証画面 -->
+  <!-- SCR-01: パスワード認証画面 -->
   <main id="authView" class="auth-shell">
     <section class="auth-card" aria-labelledby="authHeading">
       <h1 id="authHeading">AI会議ファシリテーター</h1>
-      <p class="auth-lead">対面会議室モニター用 フルスクリーン進行・書記・まとめAI</p>
+      <p class="auth-lead">対面会議室モニター用<br>フルスクリーン進行・書記・まとめAI</p>
 
       <form id="loginForm" action="/api/auth/login" method="POST">
         <div class="form-group">
-          <label for="current-password">共有パスコード（必須）</label>
+          <label for="current-password">パスワード</label>
           <div class="password-row">
             <input
               type="password"
@@ -24,6 +24,7 @@
               name="password"
               autocomplete="current-password"
               enterkeyhint="done"
+              autofocus
               required
               aria-describedby="passcode-hint login-error"
             >
@@ -35,8 +36,8 @@
               aria-describedby="toggle-warning"
             >表示</button>
           </div>
-          <span id="toggle-warning" class="visually-hidden">注意：パスコードを画面上に平文で表示します。</span>
-          <span id="passcode-hint" class="field-hint">初期設定のパスコードは <code>1234</code>（環境変数 <code>APP_PASSCODE</code> で変更可）</span>
+          <span id="toggle-warning" class="visually-hidden">注意：パスワードを画面上に平文で表示します。</span>
+          <span id="passcode-hint" class="field-hint">初期設定のパスワードは <code>1234</code>（環境変数 <code>APP_PASSCODE</code> で変更可）</span>
         </div>
 
         <p id="login-error" class="error-banner" aria-live="polite" hidden></p>

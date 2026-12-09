@@ -2171,6 +2171,13 @@ function stopActiveAudioAndSockets(): void {
   avatar.setState("idle");
 }
 
+function focusLoginPasswordInput(): void {
+  const input = document.getElementById("current-password") as HTMLInputElement | null;
+  const authView = document.getElementById("authView");
+  if (!input || !authView || authView.hidden) return;
+  input.focus();
+}
+
 function showAuthView(): void {
   stopActiveAudioAndSockets();
   closeMeetingDialogs();
@@ -2179,6 +2186,7 @@ function showAuthView(): void {
   $<HTMLElement>("lobbyView").hidden = true;
   $<HTMLElement>("appView").hidden = true;
   $<HTMLElement>("authView").hidden = false;
+  focusLoginPasswordInput();
 }
 
 async function enterLobbyView(preferredProjectId?: string): Promise<void> {
@@ -3348,13 +3356,17 @@ function bindEvents(): void {
 
 async function boot(): Promise<void> {
   bindEvents();
+  focusLoginPasswordInput();
   try {
     const me = await apiJson<{ authenticated: boolean }>("/api/auth/me");
     if (me.authenticated) {
       await enterLobbyView();
+    } else {
+      focusLoginPasswordInput();
     }
   } catch {
     // show login screen
+    focusLoginPasswordInput();
   }
 }
 
