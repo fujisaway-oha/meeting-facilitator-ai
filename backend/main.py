@@ -67,6 +67,13 @@ async def on_startup() -> None:
     config.VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     audio.cleanup_audio_cache()
+    _, cfg_status = config.load_models_config_with_status()
+    if cfg_status.get("used_fallback"):
+        logger.warning(
+            "Startup models config warning: %s (effective_models=%s)",
+            "; ".join(cfg_status.get("errors", [])),
+            cfg_status.get("effective_models", {}),
+        )
     recovered = scribe_coordinator.recover_pending_jobs(start_workers=True)
     if recovered["pending"] or recovered["failed"]:
         logger.info(
@@ -183,6 +190,7 @@ class BoardItemPatchRequest(BaseModel):
     category: str
     content: str
     is_locked: bool = True
+    expected_version: int | None = None
 
 
 class FacilitateRequest(BaseModel):
@@ -263,6 +271,7 @@ def health() -> dict[str, Any]:
     ollama_status = agents.check_ollama()
     voicevox_status = audio.check_voicevox()
     whisper_status = audio.check_whisper()
+    models_cfg, models_cfg_status = config.load_models_config_with_status()
     configured_models = agents.check_configured_models(
         ollama_status.get("models", []),
         ollama_connected=bool(ollama_status.get("connected")),
@@ -278,7 +287,8 @@ def health() -> dict[str, Any]:
         "has_custom_videos": has_videos,
         "has_vrm_model": vrm_file is not None,
         "vrm_model_url": f"/models/{vrm_file.name}" if vrm_file else None,
-        "models_config": config.load_models_config().get("agents", {}),
+        "models_config": models_cfg.get("agents", {}),
+        "models_config_status": models_cfg_status,
         "configured_models": configured_models,
         "persona_voices": personas.list_persona_voice_presets(),
     }
@@ -1005,6 +1015,7 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
             content=body.content,
             item_id=body.item_id,
             is_locked=body.is_locked,
+            expected_version=body.expected_version,
         )
     except db.BoardItemNotFoundError as exc:
         return JSONResponse(
@@ -1012,6 +1023,16 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
             content={
                 "detail": str(exc),
                 "error_code": "board_item_conflict",
+                "board": db.get_meeting_detail(meeting_id)["board"],
+            },
+        )
+    except db.BoardItemVersionConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "error_code": "board_item_version_conflict",
+                "current_item": exc.current_item,
                 "board": db.get_meeting_detail(meeting_id)["board"],
             },
         )

@@ -1928,6 +1928,118 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([it["content"] for it in updated["decisions"]], ["ロゴ色は緑に決定"])
 
+    async def test_update_during_inference_respects_manual_delete_edit_and_lock_in_async_and_sync(
+        self,
+    ) -> None:
+        """#40 再検証指摘：書記がupdateで文言変更を返しても、推論中の削除・修正・保護を維持し新規追加のみ反映する。"""
+        project_id = self.meeting["meeting"]["project_id"]
+
+        for mode in ("async", "sync"):
+            for manual_action in ("delete", "edit_and_lock", "lock_only"):
+                with self.subTest(mode=mode, manual_action=manual_action):
+                    created = db.create_meeting(
+                        project_id=project_id,
+                        title=f"再検証-{mode}-{manual_action}",
+                        agenda="公開日確認",
+                        duration_minutes=30,
+                        carry_over=False,
+                    )
+                    mid = created["meeting"]["id"]
+                    board = db.sync_board_from_scribe(
+                        mid,
+                        {
+                            "decisions": ["公開日 15日"],
+                            "requests": [],
+                            "waiting_materials": [],
+                            "undecided": [],
+                        },
+                    )
+                    target_id = board["decisions"][0]["id"]
+                    utt = db.add_utterance(
+                        mid,
+                        "公開日 16日に更新し、担当は田中さんに決定しました",
+                        "参加者",
+                        "stt",
+                    )
+
+                    started = threading.Event()
+                    release = threading.Event()
+
+                    def _fake_ollama(*args, **kwargs):
+                        started.set()
+                        release.wait(timeout=3.0)
+                        return (
+                            {
+                                "update": [{"id": "B1", "content": "公開日 16日"}],
+                                "add": [{"category": "decisions", "content": "担当は田中"}],
+                            },
+                            "qwen2.5:14b",
+                        )
+
+                    with mock.patch.object(
+                        agents, "_call_ollama_json_with_retry", side_effect=_fake_ollama
+                    ):
+                        if mode == "async":
+                            self.coordinator.enqueue(
+                                meeting_id=mid,
+                                utterance=utt,
+                                model=None,
+                                use_mock=False,
+                            )
+                            task = None
+                        else:
+                            task = asyncio.create_task(
+                                self.coordinator.run_sync_scribe(
+                                    meeting_id=mid,
+                                    utterance=utt,
+                                    model=None,
+                                    use_mock=False,
+                                    broadcast_board=False,
+                                )
+                            )
+
+                        while not started.is_set():
+                            await asyncio.sleep(0.01)
+
+                        if manual_action == "delete":
+                            db.delete_board_item(mid, target_id)
+                        elif manual_action == "edit_and_lock":
+                            db.upsert_manual_board_item(
+                                mid,
+                                category="decisions",
+                                content="公開日 17日",
+                                item_id=target_id,
+                                is_locked=True,
+                            )
+                        else:
+                            db.upsert_manual_board_item(
+                                mid,
+                                category="decisions",
+                                content="公開日 15日",
+                                item_id=target_id,
+                                is_locked=True,
+                            )
+
+                        release.set()
+                        if mode == "async":
+                            self.assertTrue(
+                                await self.coordinator.wait_for_meeting(mid, timeout=3.0)
+                            )
+                        else:
+                            assert task is not None
+                            await task
+
+                    final_decisions = [
+                        it["content"]
+                        for it in db.get_meeting_detail(mid)["board"]["decisions"]
+                    ]
+                    if manual_action == "delete":
+                        self.assertEqual(final_decisions, ["担当は田中"])
+                    elif manual_action == "edit_and_lock":
+                        self.assertEqual(final_decisions, ["公開日 17日", "担当は田中"])
+                    else:
+                        self.assertEqual(final_decisions, ["公開日 15日", "担当は田中"])
+
 
 class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -2588,6 +2700,321 @@ class TestIssue47LongMeetingSummarizer(unittest.TestCase):
         self.assertEqual(res["summary_meta"]["strategy"], "single_pass")
         self.assertIsNone(res["summary_meta"]["notice"])
         self.assertEqual(captured_options, [{"num_ctx": 8192}])
+
+
+class TestIssue51BoardItemOptimisticLock(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue51検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="複数端末同時編集テスト会議",
+            agenda="項目版数管理",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    async def test_concurrent_edit_conflict_returns_409_with_current_item_and_allows_other_item(
+        self,
+    ) -> None:
+        board0 = db.sync_board_from_scribe(
+            self.meeting_id,
+            {
+                "decisions": ["公開日 15日", "ロゴは青"],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            },
+        )
+        item_a = next(it for it in board0["decisions"] if it["content"] == "公開日 15日")
+        other_item = next(it for it in board0["decisions"] if it["content"] == "ロゴは青")
+        self.assertEqual(item_a["version"], 1)
+        self.assertEqual(other_item["version"], 1)
+
+        # 端末Aが先に更新（version: 1 -> 2）
+        board_after_a = db.upsert_manual_board_item(
+            self.meeting_id,
+            category="decisions",
+            content="公開日 17日",
+            item_id=item_a["id"],
+            is_locked=True,
+            expected_version=item_a["version"],
+        )
+        updated_a = next(it for it in board_after_a["decisions"] if it["id"] == item_a["id"])
+        self.assertEqual(updated_a["content"], "公開日 17日")
+        self.assertEqual(updated_a["version"], 2)
+
+        # 端末Bが古い version=1 のまま保存すると BoardItemVersionConflictError が起き、Aの変更が維持される
+        with self.assertRaises(db.BoardItemVersionConflictError) as ctx:
+            db.upsert_manual_board_item(
+                self.meeting_id,
+                category="decisions",
+                content="公開日 18日",
+                item_id=item_a["id"],
+                is_locked=True,
+                expected_version=1,
+            )
+        self.assertEqual(ctx.exception.current_item["content"], "公開日 17日")
+        self.assertEqual(ctx.exception.current_item["version"], 2)
+
+        # 別の項目は引き続き version=1 で正常保存できる
+        board_after_other = db.upsert_manual_board_item(
+            self.meeting_id,
+            category="decisions",
+            content="ロゴは緑",
+            item_id=other_item["id"],
+            is_locked=True,
+            expected_version=other_item["version"],
+        )
+        updated_other = next(
+            it for it in board_after_other["decisions"] if it["id"] == other_item["id"]
+        )
+        self.assertEqual(updated_other["content"], "ロゴは緑")
+        self.assertEqual(updated_other["version"], 2)
+
+        # API経由でも 409 board_item_version_conflict と最新 current_item が返り、最新versionで再保存できる
+        def _make_stub_modules() -> dict[str, types.ModuleType]:
+            fastapi_mod = types.ModuleType("fastapi")
+
+            class _FakeHTTPException(Exception):
+                def __init__(self, status_code: int, detail: str = "") -> None:
+                    super().__init__(detail)
+                    self.status_code = status_code
+                    self.detail = detail
+
+            class _FakeFastAPI:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def on_event(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def middleware(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def get(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def post(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def patch(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def delete(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def websocket(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                def mount(self, *args, **kwargs) -> None:
+                    pass
+
+            for name in (
+                "Cookie",
+                "Depends",
+                "File",
+                "Form",
+                "Request",
+                "Response",
+                "UploadFile",
+                "WebSocket",
+                "WebSocketDisconnect",
+            ):
+                setattr(fastapi_mod, name, lambda *a, **kw: None)
+            fastapi_mod.FastAPI = _FakeFastAPI
+            fastapi_mod.HTTPException = _FakeHTTPException
+            fastapi_mod.status = types.SimpleNamespace(HTTP_401_UNAUTHORIZED=401)
+
+            responses_mod = types.ModuleType("fastapi.responses")
+
+            class _FakeJSONResponse:
+                def __init__(self, content, status_code: int = 200) -> None:
+                    self.status_code = status_code
+                    self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+            responses_mod.FileResponse = object
+            responses_mod.JSONResponse = _FakeJSONResponse
+
+            staticfiles_mod = types.ModuleType("fastapi.staticfiles")
+            staticfiles_mod.StaticFiles = lambda *a, **kw: None
+
+            pydantic_mod = types.ModuleType("pydantic")
+
+            class _FakeBaseModel:
+                def __init__(self, **kwargs) -> None:
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            pydantic_mod.BaseModel = _FakeBaseModel
+            return {
+                "fastapi": fastapi_mod,
+                "fastapi.responses": responses_mod,
+                "fastapi.staticfiles": staticfiles_mod,
+                "pydantic": pydantic_mod,
+            }
+
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _make_stub_modules())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                stale_req = backend_main.BoardItemPatchRequest(
+                    item_id=item_a["id"],
+                    category="decisions",
+                    content="公開日 18日",
+                    is_locked=True,
+                    expected_version=1,
+                )
+                res_conflict = await backend_main.api_patch_board_item(self.meeting_id, stale_req)
+                self.assertEqual(res_conflict.status_code, 409)
+                conflict_payload = json.loads(res_conflict.body.decode("utf-8"))
+                self.assertEqual(conflict_payload["error_code"], "board_item_version_conflict")
+                self.assertEqual(conflict_payload["current_item"]["id"], item_a["id"])
+                self.assertEqual(conflict_payload["current_item"]["content"], "公開日 17日")
+                self.assertEqual(conflict_payload["current_item"]["version"], 2)
+
+                # Aの変更が維持されていること
+                after_conflict = db.get_meeting_detail(self.meeting_id)
+                cur_a = next(it for it in after_conflict["board"]["decisions"] if it["id"] == item_a["id"])
+                self.assertEqual(cur_a["content"], "公開日 17日")
+
+                # 返却された最新version=2を使って再保存すれば同一IDのまま更新できる
+                retry_req = backend_main.BoardItemPatchRequest(
+                    item_id=item_a["id"],
+                    category="decisions",
+                    content="公開日 18日（合意済み）",
+                    is_locked=True,
+                    expected_version=conflict_payload["current_item"]["version"],
+                )
+                res_ok = await backend_main.api_patch_board_item(self.meeting_id, retry_req)
+                self.assertIsInstance(res_ok, dict)
+                saved_a = next(it for it in res_ok["board"]["decisions"] if it["id"] == item_a["id"])
+                self.assertEqual(saved_a["content"], "公開日 18日（合意済み）")
+                self.assertEqual(saved_a["version"], 3)
+            finally:
+                sys.modules.pop("backend.main", None)
+
+
+class TestIssue45ModelsConfigValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_config_path = config.CONFIG_PATH
+        self._orig_yaml = config.yaml
+        self._orig_warn_key = config._LAST_CONFIG_WARNING_KEY
+
+    def tearDown(self) -> None:
+        config.CONFIG_PATH = self._orig_config_path
+        config.yaml = self._orig_yaml
+        config._LAST_CONFIG_WARNING_KEY = self._orig_warn_key
+        self._tmpdir.cleanup()
+
+    def test_missing_file_syntax_error_missing_fields_and_valid_config(self) -> None:
+        fake_yaml = types.SimpleNamespace()
+
+        def _fake_safe_load(text: str):
+            if "INVALID_YAML" in text:
+                raise ValueError("syntax error at line 1")
+            return json.loads(text)
+
+        fake_yaml.safe_load = _fake_safe_load
+        config.yaml = fake_yaml
+
+        # 1. 設定ファイル欠落
+        config.CONFIG_PATH = Path(self._tmpdir.name) / "missing.yaml"
+        cfg_missing, st_missing = config.load_models_config_with_status()
+        self.assertFalse(st_missing["ok"])
+        self.assertTrue(st_missing["used_fallback"])
+        self.assertEqual(st_missing["fallback_roles"], ["facilitator", "scribe", "summarizer"])
+        self.assertTrue(any("見つかりません" in e for e in st_missing["errors"]))
+        self.assertEqual(cfg_missing["agents"]["scribe"]["model"], "llama3.1:latest")
+
+        # 2. 構文エラー
+        bad_path = Path(self._tmpdir.name) / "broken.yaml"
+        bad_path.write_text("INVALID_YAML: [", encoding="utf-8")
+        config.CONFIG_PATH = bad_path
+        _, st_syntax = config.load_models_config_with_status()
+        self.assertFalse(st_syntax["ok"])
+        self.assertTrue(st_syntax["used_fallback"])
+        self.assertTrue(any("構文解析" in e for e in st_syntax["errors"]))
+
+        # 3. 必須項目の一部欠落（scribe.model のみ未設定）
+        partial_path = Path(self._tmpdir.name) / "partial.yaml"
+        partial_path.write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "facilitator": {"model": "llama3.1:8b"},
+                        "scribe": {"temperature": 0.1},
+                        "summarizer": {"model": "gemma3:12b"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        config.CONFIG_PATH = partial_path
+        checked_partial = agents.check_configured_models(
+            ["llama3.1:8b", "llama3.1:latest", "gemma3:12b"],
+            ollama_connected=True,
+        )
+        self.assertTrue(checked_partial["config_status"]["used_fallback"])
+        self.assertEqual(checked_partial["config_status"]["fallback_roles"], ["scribe"])
+        self.assertTrue(checked_partial["roles"]["scribe"]["using_default"])
+        self.assertEqual(checked_partial["roles"]["scribe"]["model"], "llama3.1:latest")
+        self.assertFalse(checked_partial["roles"]["facilitator"]["using_default"])
+        self.assertEqual(checked_partial["roles"]["facilitator"]["model"], "llama3.1:8b")
+
+        # 4. 正常系
+        valid_path = Path(self._tmpdir.name) / "valid.yaml"
+        valid_path.write_text(
+            json.dumps(
+                {
+                    "agents": {
+                        "facilitator": {"model": "llama3.1:latest"},
+                        "scribe": {"model": "qwen2.5:14b"},
+                        "summarizer": {"model": "gemma3:12b"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        config.CONFIG_PATH = valid_path
+        checked_valid = agents.check_configured_models(
+            ["llama3.1:latest", "qwen2.5:14b", "gemma3:12b"],
+            ollama_connected=True,
+        )
+        self.assertTrue(checked_valid["config_status"]["ok"])
+        self.assertFalse(checked_valid["config_status"]["used_fallback"])
+        self.assertEqual(checked_valid["config_status"]["fallback_roles"], [])
+        self.assertEqual(checked_valid["config_status"]["errors"], [])
+        self.assertFalse(checked_valid["roles"]["scribe"]["using_default"])
+        self.assertEqual(checked_valid["roles"]["scribe"]["model"], "qwen2.5:14b")
+
+        # 5. PyYAML 未導入
+        config.yaml = None
+        _, st_no_yaml = config.load_models_config_with_status()
+        self.assertTrue(st_no_yaml["used_fallback"])
+        self.assertTrue(any("PyYAML" in e for e in st_no_yaml["errors"]))
 
 
 if __name__ == "__main__":

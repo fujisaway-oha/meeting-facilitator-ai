@@ -28,6 +28,12 @@ import {
   resolveSelectedProjectId,
 } from "./lobby/lobbyFormState";
 import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
+import {
+  buildModelsConfigWarning,
+  normalizeAiExecutionMode,
+  resolveAiModeStatus,
+  type ModelsConfigStatusInfo,
+} from "./session/aiModePresentation";
 import { resolveBoardItemSubmitError } from "./session/boardEditConflict";
 import { computeMeetingEditUiState } from "./session/meetingEditState";
 import {
@@ -54,6 +60,7 @@ const AVATAR_MODE_STORAGE_KEY = "meeting_ai_avatar_mode";
 const ANNOUNCER_PRESET_STORAGE_KEY = "meeting_ai_announcer_preset";
 const RESPONSE_MODE_STORAGE_KEY = "meeting_ai_response_mode";
 const VOICE_SPEAKER_STORAGE_KEY = "meeting_ai_voice_speaker_map";
+const AI_MODE_STORAGE_KEY = "meeting_ai_mode";
 
 type VoiceResponseMode = "name_only" | "name_or_request" | "always";
 
@@ -226,6 +233,7 @@ let currentMeetingId = "";
 let currentUtterances: Utterance[] = [];
 let currentBoard: BoardMap = emptyBoard();
 let editingBoardItemId: string | null = null;
+let editingBoardItemVersion: number | null = null;
 let currentAgendaState: AgendaState | null = null;
 let serverClockOffsetMs = 0;
 let agendaTickTimer = 0;
@@ -239,6 +247,7 @@ let currentSocket: WebSocket | null = null;
 let voiceTalkRecorder: MediaRecorder | null = null;
 let whisperWarnedKey = "";
 let missingOllamaModelsWarnedKey = "";
+let modelsConfigWarnedKey = "";
 const meetingSession = new MeetingSessionGuard();
 const listeningController = new ContinuousListeningController();
 const voicePreviewController = new VoicePreviewController();
@@ -274,10 +283,12 @@ function scheduleContinuousVoiceRestart(
 }
 
 interface ConfiguredModelsInfo {
-  roles: Record<string, { model: string; available: boolean | null }>;
+  roles: Record<string, { model: string; available: boolean | null; using_default?: boolean }>;
   missing_models: string[];
+  config_status?: ModelsConfigStatusInfo;
 }
 let lastConfiguredModels: ConfiguredModelsInfo | null = null;
+let lastModelsConfigStatus: ModelsConfigStatusInfo | null = null;
 
 function emptyBoard(): BoardMap {
   return {
@@ -351,11 +362,28 @@ function isCurrentMeetingLocked(): boolean {
   return computeMeetingEditUiState(isCurrentMeetingCompleted(), meetingSummarizing).inputsLocked;
 }
 
+function getSelectedAiMode(): string {
+  const select = document.getElementById("modeSelect") as HTMLSelectElement | null;
+  return normalizeAiExecutionMode(select?.value);
+}
+
+function updateAiModeBadges(): void {
+  const presentation = resolveAiModeStatus(getSelectedAiMode(), ollamaConnected);
+  for (const id of ["ollamaBadge", "lobbyOllamaBadge"]) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.className = presentation.badgeClass;
+      el.textContent = presentation.badgeText;
+    }
+  }
+  const hintEl = document.getElementById("aiModeStatusHint");
+  if (hintEl) {
+    hintEl.textContent = presentation.detailHint;
+  }
+}
+
 function shouldUseMock(): boolean {
-  const mode = $<HTMLSelectElement>("modeSelect").value;
-  if (mode === "mock") return true;
-  if (mode === "ollama") return false;
-  return !ollamaConnected;
+  return resolveAiModeStatus(getSelectedAiMode(), ollamaConnected).useMock;
 }
 
 function updateHintVisibility(state?: string): void {
@@ -689,12 +717,14 @@ function openBoardItemModal(item?: BoardItem): void {
 
   if (item) {
     editingBoardItemId = item.id;
+    editingBoardItemVersion = typeof item.version === "number" ? item.version : null;
     titleEl.textContent = "議事ボード項目の編集";
     catSelect.value = item.category;
     contentInput.value = item.content;
     submitBtn.textContent = "更新を保存";
   } else {
     editingBoardItemId = null;
+    editingBoardItemVersion = null;
     titleEl.textContent = "議事ボードへの手動追加";
     catSelect.value = "decisions";
     contentInput.value = "";
@@ -1055,6 +1085,30 @@ function renderRoleModelsSummary(): void {
     container.appendChild(note);
   }
 
+  const configWarning = buildModelsConfigWarning(lastModelsConfigStatus);
+  if (configWarning) {
+    const warnBox = document.createElement("div");
+    warnBox.className = "role-models-config-warning";
+    warnBox.setAttribute("role", "alert");
+
+    const titleEl = document.createElement("p");
+    titleEl.className = "role-models-config-warning-title";
+    titleEl.textContent = configWarning.title;
+    warnBox.appendChild(titleEl);
+
+    if (configWarning.errors.length > 0) {
+      const errUl = document.createElement("ul");
+      errUl.className = "role-models-config-errors";
+      for (const errText of configWarning.errors) {
+        const errLi = document.createElement("li");
+        errLi.textContent = errText;
+        errUl.appendChild(errLi);
+      }
+      warnBox.appendChild(errUl);
+    }
+    container.appendChild(warnBox);
+  }
+
   if (!lastConfiguredModels) {
     const loading = document.createElement("span");
     loading.className = "field-hint";
@@ -1077,7 +1131,7 @@ function renderRoleModelsSummary(): void {
 
     const modelSpan = document.createElement("code");
     modelSpan.className = "role-models-name";
-    modelSpan.textContent = entry.model;
+    modelSpan.textContent = entry.using_default ? `${entry.model}（既定）` : entry.model;
 
     const statusSpan = document.createElement("span");
     if (entry.available === true) {
@@ -1111,6 +1165,7 @@ async function refreshHealth(): Promise<void> {
       message?: string;
       recovery_hint?: string;
     };
+    models_config_status?: ModelsConfigStatusInfo;
     configured_models?: ConfiguredModelsInfo;
     persona_voices?: Record<string, PersonaVoicePresetInfo>;
     has_custom_videos: boolean;
@@ -1149,6 +1204,18 @@ async function refreshHealth(): Promise<void> {
     }
   }
 
+  lastModelsConfigStatus = h.models_config_status ?? h.configured_models?.config_status ?? null;
+  const cfgWarning = buildModelsConfigWarning(lastModelsConfigStatus);
+  if (cfgWarning) {
+    const key = cfgWarning.errors.join("|");
+    if (modelsConfigWarnedKey !== key) {
+      modelsConfigWarnedKey = key;
+      showToast(cfgWarning.toastMessage, "error", 10000);
+    }
+  } else {
+    modelsConfigWarnedKey = "";
+  }
+
   if (h.configured_models) {
     lastConfiguredModels = h.configured_models;
     const missing = h.configured_models.missing_models || [];
@@ -1167,18 +1234,10 @@ async function refreshHealth(): Promise<void> {
     }
   }
 
-  const ollamaClass = ollamaConnected ? "hud-chip badge-ok" : "hud-chip badge-warn";
-  const ollamaText = ollamaConnected ? "🟢 LLM接続中" : "🟡 デモモード";
+  updateAiModeBadges();
   const vvClass = h.voicevox.connected ? "hud-chip badge-ok" : "hud-chip badge-warn";
   const vvText = h.voicevox.connected ? "🟢 VOICEVOX" : "🟡 標準音声";
 
-  for (const id of ["ollamaBadge", "lobbyOllamaBadge"]) {
-    const el = document.getElementById(id);
-    if (el) {
-      el.className = ollamaClass;
-      el.textContent = ollamaText;
-    }
-  }
   for (const id of ["voicevoxBadge", "lobbyVoicevoxBadge"]) {
     const el = document.getElementById(id);
     if (el) {
@@ -2207,6 +2266,7 @@ function clearMeetingDisplayState(): void {
   currentBoard = emptyBoard();
   currentAgendaState = null;
   editingBoardItemId = null;
+  editingBoardItemVersion = null;
   const heard = document.getElementById("userHeardText");
   if (heard) {
     heard.hidden = true;
@@ -2294,6 +2354,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
   currentBoard = emptyBoard();
   currentAgendaState = null;
   editingBoardItemId = null;
+  editingBoardItemVersion = null;
 
   const detail = await apiJson<{
     meeting: MeetingSummaryInfo;
@@ -3177,6 +3238,20 @@ function bindEvents(): void {
     applyAnnouncerPreset("hinata", false);
   }
 
+  const modeSelect = $<HTMLSelectElement>("modeSelect");
+  const savedAiMode = normalizeAiExecutionMode(
+    window.localStorage.getItem(AI_MODE_STORAGE_KEY),
+  );
+  modeSelect.value = savedAiMode;
+  updateAiModeBadges();
+  modeSelect.addEventListener("change", () => {
+    const mode = normalizeAiExecutionMode(modeSelect.value);
+    window.localStorage.setItem(AI_MODE_STORAGE_KEY, mode);
+    updateAiModeBadges();
+    const status = resolveAiModeStatus(mode, ollamaConnected);
+    showToast(status.detailHint, status.isConnectionError ? "error" : "info");
+  });
+
   const responseModeSelect = $<HTMLSelectElement>("responseModeSelect");
   const savedResponseMode = window.localStorage.getItem(
     RESPONSE_MODE_STORAGE_KEY,
@@ -3514,12 +3589,14 @@ function bindEvents(): void {
             category: $<HTMLSelectElement>("manualCategory").value,
             content,
             is_locked: true,
+            expected_version: editingBoardItemVersion,
           }),
         },
       );
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
       const wasEdit = Boolean(editingBoardItemId);
       editingBoardItemId = null;
+      editingBoardItemVersion = null;
       contentInput.value = "";
       const conflictNotice = document.getElementById("addBoardConflictNotice");
       if (conflictNotice) {
@@ -3532,9 +3609,14 @@ function bindEvents(): void {
       showToast(wasEdit ? "ボード項目を更新しました。" : "ボード項目を追加しました。", "success");
     } catch (err) {
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
-      const resolution = resolveBoardItemSubmitError(err, editingBoardItemId);
+      const resolution = resolveBoardItemSubmitError(
+        err,
+        editingBoardItemId,
+        editingBoardItemVersion,
+      );
       if (resolution.isBoardItemConflict) {
         editingBoardItemId = resolution.nextEditingItemId;
+        editingBoardItemVersion = resolution.nextEditingItemVersion;
         if (resolution.dialogTitle) {
           $<HTMLHeadingElement>("addBoardDialogTitle").textContent = resolution.dialogTitle;
         }

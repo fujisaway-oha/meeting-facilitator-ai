@@ -1160,8 +1160,9 @@ h1, h2, h3, p {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.38; transform: scale(0.76); }
 }
-.badge-ok   { background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; }
-.badge-warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.badge-ok    { background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; }
+.badge-warn  { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.badge-error { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
 
 /* 完了済み会議の閲覧ガードバナー */
 .completed-guard-banner {
@@ -2062,6 +2063,25 @@ button:disabled {
 
 .role-models-status.is-unknown {
   color: var(--ink-muted);
+}
+
+.role-models-config-warning {
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  color: #991b1b;
+  font-size: 0.74rem;
+}
+
+.role-models-config-warning-title {
+  margin: 0;
+  font-weight: 700;
+}
+
+.role-models-config-errors {
+  margin: 0.25rem 0 0 1rem;
+  padding: 0;
 }
 
 .drawer-row-between {
