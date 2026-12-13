@@ -34,7 +34,11 @@ import {
   resolveAiModeStatus,
   type ModelsConfigStatusInfo,
 } from "./session/aiModePresentation";
-import { resolveBoardItemSubmitError } from "./session/boardEditConflict";
+import {
+  buildDeleteBoardItemPath,
+  resolveBoardItemDeleteError,
+  resolveBoardItemSubmitError,
+} from "./session/boardEditConflict";
 import { computeMeetingEditUiState } from "./session/meetingEditState";
 import {
   buildScribeRecoveryNotice,
@@ -234,6 +238,7 @@ let currentUtterances: Utterance[] = [];
 let currentBoard: BoardMap = emptyBoard();
 let editingBoardItemId: string | null = null;
 let editingBoardItemVersion: number | null = null;
+let pendingDeleteConflictItem: BoardItem | null = null;
 let currentAgendaState: AgendaState | null = null;
 let serverClockOffsetMs = 0;
 let agendaTickTimer = 0;
@@ -517,6 +522,7 @@ function applyMeetingEditableState(): void {
     "openAddBoardItemBtn",
     "liveAddBoardBtn",
     "submitBoardItemBtn",
+    "confirmDeleteBoardConflictBtn",
     "agendaStartBtn",
     "agendaPauseBtn",
     "agendaExtendBtn",
@@ -734,22 +740,72 @@ function openBoardItemModal(item?: BoardItem): void {
   contentInput.focus();
 }
 
+function openDeleteBoardConflictModal(
+  latestItem: BoardItem,
+  attemptedDisplayText: string,
+  latestDisplayText: string,
+  confirmMessage: string,
+): void {
+  pendingDeleteConflictItem = latestItem;
+  $<HTMLElement>("deleteBoardConflictMessage").textContent = confirmMessage;
+  $<HTMLElement>("deleteBoardAttemptedText").textContent = attemptedDisplayText;
+  $<HTMLElement>("deleteBoardLatestText").textContent = latestDisplayText;
+  $<HTMLButtonElement>("confirmDeleteBoardConflictBtn").disabled = isCurrentMeetingLocked();
+  const dlg = $<HTMLDialogElement>("deleteBoardConflictDialog");
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+}
+
 async function deleteBoardItem(item: BoardItem): Promise<void> {
   if (!currentMeetingId || isCurrentMeetingLocked()) return;
   const sessionToken = meetingSession.currentToken;
   const targetMeetingId = currentMeetingId;
   try {
     const res = await apiJson<{ board: BoardMap }>(
-      `/api/meetings/${targetMeetingId}/board-items/${item.id}`,
+      buildDeleteBoardItemPath(targetMeetingId, item),
       { method: "DELETE", signal: meetingSession.currentSignal },
     );
     if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+    pendingDeleteConflictItem = null;
+    const conflictDlg = document.getElementById(
+      "deleteBoardConflictDialog",
+    ) as HTMLDialogElement | null;
+    if (conflictDlg?.open) {
+      conflictDlg.close();
+    }
     currentBoard = res.board;
     renderBoard(currentBoard);
     showToast("ボード項目を削除しました。", "info");
   } catch (err) {
     if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
-    showToast((err as Error).message, "error");
+    const resolution = resolveBoardItemDeleteError(err, item);
+    if (resolution.refreshedBoard) {
+      currentBoard = resolution.refreshedBoard;
+      renderBoard(currentBoard);
+    }
+    if (
+      resolution.conflictType === "version_conflict" &&
+      resolution.latestItem &&
+      resolution.latestDisplayText &&
+      resolution.confirmMessage
+    ) {
+      openDeleteBoardConflictModal(
+        resolution.latestItem,
+        resolution.attemptedDisplayText,
+        resolution.latestDisplayText,
+        resolution.confirmMessage,
+      );
+    } else if (resolution.conflictType === "deleted") {
+      pendingDeleteConflictItem = null;
+      const conflictDlg = document.getElementById(
+        "deleteBoardConflictDialog",
+      ) as HTMLDialogElement | null;
+      if (conflictDlg?.open) {
+        conflictDlg.close();
+      }
+    }
+    showToast(resolution.toastMessage, resolution.toastKind);
   }
 }
 
@@ -2244,6 +2300,7 @@ function closeMeetingDialogs(): void {
     "settingsDrawer",
     "agendaDrawer",
     "leaveMeetingDialog",
+    "deleteBoardConflictDialog",
   ];
   for (const id of dialogIds) {
     const dlg = document.getElementById(id) as HTMLDialogElement | null;
@@ -2267,6 +2324,7 @@ function clearMeetingDisplayState(): void {
   currentAgendaState = null;
   editingBoardItemId = null;
   editingBoardItemVersion = null;
+  pendingDeleteConflictItem = null;
   const heard = document.getElementById("userHeardText");
   if (heard) {
     heard.hidden = true;
@@ -2355,6 +2413,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
   currentAgendaState = null;
   editingBoardItemId = null;
   editingBoardItemVersion = null;
+  pendingDeleteConflictItem = null;
 
   const detail = await apiJson<{
     meeting: MeetingSummaryInfo;
@@ -3551,7 +3610,24 @@ function bindEvents(): void {
     }
   });
 
-  // MDL-01: ボード手動追加・編集モーダル
+  // MDL-01: ボード手動追加・編集モーダル & MDL-05: 削除競合再確認モーダル
+  const deleteBoardConflictDialog = $<HTMLDialogElement>("deleteBoardConflictDialog");
+  const confirmDeleteConflictBtn = $<HTMLButtonElement>("confirmDeleteBoardConflictBtn");
+  $<HTMLButtonElement>("cancelDeleteBoardConflictBtn").addEventListener("click", () => {
+    pendingDeleteConflictItem = null;
+    deleteBoardConflictDialog.close();
+  });
+  confirmDeleteConflictBtn.addEventListener("click", async () => {
+    if (!pendingDeleteConflictItem || isCurrentMeetingLocked()) return;
+    const targetItem = pendingDeleteConflictItem;
+    confirmDeleteConflictBtn.disabled = true;
+    try {
+      await deleteBoardItem(targetItem);
+    } finally {
+      confirmDeleteConflictBtn.disabled = isCurrentMeetingLocked();
+    }
+  });
+
   const addBoardDialog = $<HTMLDialogElement>("addBoardDialog");
   $<HTMLButtonElement>("openAddBoardItemBtn").addEventListener("click", () => openBoardItemModal());
   $<HTMLButtonElement>("cancelAddBoardBtn").addEventListener("click", () => addBoardDialog.close());

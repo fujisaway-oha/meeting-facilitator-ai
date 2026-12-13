@@ -620,6 +620,26 @@
     </div>
   </dialog>
 
+  <!-- MDL-05: 議事ボード削除競合の最新内容再確認モーダル -->
+  <dialog id="deleteBoardConflictDialog" class="modal-dialog" closedby="any" aria-labelledby="deleteBoardConflictTitle">
+    <div class="dialog-inner">
+      <h2 id="deleteBoardConflictTitle">他の操作で更新された項目です</h2>
+      <p id="deleteBoardConflictMessage" class="drawer-subtext"></p>
+      <div class="form-group">
+        <label>削除操作時の表示内容</label>
+        <p id="deleteBoardAttemptedText" class="field-hint"></p>
+      </div>
+      <div class="form-group">
+        <label>現在の最新内容</label>
+        <p id="deleteBoardLatestText" class="field-hint summarizing-inline-notice" role="status" aria-live="polite"></p>
+      </div>
+      <div class="dialog-buttons">
+        <button id="confirmDeleteBoardConflictBtn" type="button" class="btn-danger-solid">最新内容を確認して削除</button>
+        <button id="cancelDeleteBoardConflictBtn" type="button" class="btn-ghost-light">削除せず最新内容を残す</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- 非ブロッキング・トースト通知コンテナ -->
   <div id="toastContainer" class="toast-stack" aria-live="polite"></div>
 </body>

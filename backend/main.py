@@ -376,6 +376,12 @@ def api_delete_meeting(meeting_id: str) -> dict[str, Any]:
 
 
 # --- Utterances & Whisper Audio ---
+def _initial_scribe_job_status(text: str, speaker: str, use_mock: bool) -> str:
+    if not use_mock and agents.is_skippable_scribe_utterance(text, speaker):
+        return "skipped"
+    return "pending"
+
+
 async def _process_utterance_and_scribe(
     meeting_id: str,
     text: str,
@@ -385,7 +391,16 @@ async def _process_utterance_and_scribe(
     use_mock: bool,
 ) -> dict[str, Any]:
     _ensure_meeting_active(meeting_id)
-    utterance = db.add_utterance(meeting_id, text=text, speaker=speaker, source=source)
+    initial_status = _initial_scribe_job_status(text, speaker, use_mock)
+    utterance = db.add_utterance(
+        meeting_id,
+        text=text,
+        speaker=speaker,
+        source=source,
+        scribe_job_status=initial_status,
+        scribe_model=model,
+        scribe_use_mock=use_mock,
+    )
     async with scribe_coordinator.track_sync_scribe(meeting_id):
         await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
@@ -409,15 +424,25 @@ async def _record_utterance_and_enqueue_scribe(
     model: str | None,
     use_mock: bool,
 ) -> dict[str, Any]:
-    """発言の保存・即時配信のみ先行し、書記LLMによるボード更新はバックグラウンドへ委譲する。"""
+    """発言の保存・書記ジョブ登録を同一トランザクションで行い、書記LLMによるボード更新はバックグラウンドへ委譲する。"""
     _ensure_meeting_active(meeting_id)
-    utterance = db.add_utterance(meeting_id, text=text, speaker=speaker, source=source)
+    initial_status = _initial_scribe_job_status(text, speaker, use_mock)
+    utterance = db.add_utterance(
+        meeting_id,
+        text=text,
+        speaker=speaker,
+        source=source,
+        scribe_job_status=initial_status,
+        scribe_model=model,
+        scribe_use_mock=use_mock,
+    )
     detail = db.get_meeting_detail(meeting_id)
     scribe_coordinator.enqueue(
         meeting_id=meeting_id,
         utterance=utterance,
         model=model,
         use_mock=use_mock,
+        job_persisted=True,
     )
     await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
     if not scribe_coordinator.is_summarizing(meeting_id):
@@ -850,7 +875,15 @@ async def api_voice_chat(
 
         # 声で「会議を締めて／終わりにします／まとめて」と言われた場合はまとめ役を自動実行
         if agents.is_close_meeting_request(user_text):
-            utterance = db.add_utterance(meeting_id, text=user_text, speaker="進行指示", source="stt")
+            utterance = db.add_utterance(
+                meeting_id,
+                text=user_text,
+                speaker="進行指示",
+                source="stt",
+                scribe_job_status="skipped",
+                scribe_model=model or None,
+                scribe_use_mock=use_mock,
+            )
             await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
             detail = db.get_meeting_detail(meeting_id)
             return await _execute_summarize_flow(
@@ -867,7 +900,15 @@ async def api_voice_chat(
         # 声で「会議を始めて」「次の議題へ」「5分延長して」等のアジェンダ操作が指示された場合
         cmd, cmd_minutes = agents.detect_agenda_voice_command(user_text)
         if cmd is not None and detail["agenda_state"]["total_count"] > 0:
-            utterance = db.add_utterance(meeting_id, text=user_text, speaker="進行指示", source="stt")
+            utterance = db.add_utterance(
+                meeting_id,
+                text=user_text,
+                speaker="進行指示",
+                source="stt",
+                scribe_job_status="skipped",
+                scribe_model=model or None,
+                scribe_use_mock=use_mock,
+            )
             await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
             detail = db.get_meeting_detail(meeting_id)
             return await _execute_agenda_voice_command(
@@ -884,7 +925,16 @@ async def api_voice_chat(
                 speaker_id=resolved_speaker,
             )
 
-        utterance = db.add_utterance(meeting_id, text=user_text, speaker="音声対話", source="stt")
+        voice_job_status = _initial_scribe_job_status(user_text, "音声対話", use_mock)
+        utterance = db.add_utterance(
+            meeting_id,
+            text=user_text,
+            speaker="音声対話",
+            source="stt",
+            scribe_job_status=voice_job_status,
+            scribe_model=model or None,
+            scribe_use_mock=use_mock,
+        )
         pending_token: asyncio.Event | None = scribe_coordinator.begin_pending_scribe(meeting_id)
         try:
             await ws_manager.broadcast(meeting_id, "utterance.created", {"utterance": utterance})
@@ -909,6 +959,8 @@ async def api_voice_chat(
             # ローカルLLMが文脈から「締め・まとめ依頼(summarize)」と判定した場合も、明示的終了指示のときのみ確定処理を実行する
             if turn.get("action") == "summarize":
                 if agents.is_close_meeting_request(user_text):
+                    if voice_job_status != "skipped":
+                        db.update_scribe_job_status(utterance["id"], "skipped")
                     scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
                     pending_token = None
                     return await _execute_summarize_flow(
@@ -929,6 +981,8 @@ async def api_voice_chat(
                     )
 
             if turn.get("action") in ("start_agenda", "next_agenda", "extend_agenda") and detail["agenda_state"]["total_count"] > 0:
+                if voice_job_status != "skipped":
+                    db.update_scribe_job_status(utterance["id"], "skipped")
                 scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
                 pending_token = None
                 return await _execute_agenda_voice_command(
@@ -955,6 +1009,8 @@ async def api_voice_chat(
                     already_tracked=True,
                 )
             else:
+                if voice_job_status != "skipped":
+                    db.update_scribe_job_status(utterance["id"], "skipped")
                 updated_board = db.get_meeting_detail(meeting_id)["board"]
         finally:
             scribe_coordinator.end_pending_scribe(meeting_id, pending_token)
@@ -1043,9 +1099,39 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
 
 
 @app.delete("/api/meetings/{meeting_id}/board-items/{item_id}", dependencies=[Depends(auth.require_auth)])
-async def api_delete_board_item(meeting_id: str, item_id: str) -> dict[str, Any]:
+async def api_delete_board_item(
+    meeting_id: str,
+    item_id: str,
+    expected_version: int | None = None,
+) -> Any:
     _ensure_meeting_active(meeting_id)
-    board = db.delete_board_item(meeting_id, item_id)
+    try:
+        board = db.delete_board_item(
+            meeting_id,
+            item_id,
+            expected_version=expected_version,
+        )
+    except db.BoardItemNotFoundError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "error_code": "board_item_conflict",
+                "board": db.get_meeting_detail(meeting_id)["board"],
+            },
+        )
+    except db.BoardItemVersionConflictError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "error_code": "board_item_version_conflict",
+                "current_item": exc.current_item,
+                "board": db.get_meeting_detail(meeting_id)["board"],
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     await ws_manager.broadcast(meeting_id, "board.updated", {"board": board})
     return {"board": board}
 
