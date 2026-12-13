@@ -13,6 +13,19 @@ class InvalidSummarizerResponseError(RuntimeError):
     """まとめ役LLMの応答が必須項目（spoken_closing / next_actions）を満たさない場合のエラー（#42）。"""
 
 
+class ScribeBoardResult(dict):
+    """書記の出力4分類dictに、推論時DB項目ID付きの適用差分情報を付帯するコンテナ（#40）。"""
+
+    def __init__(
+        self,
+        mapping: dict[str, list[str]],
+        *,
+        scribe_ops: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(mapping)
+        self.scribe_ops = scribe_ops
+
+
 def check_ollama() -> dict[str, Any]:
     url = f"{config.OLLAMA_BASE_URL}/api/tags"
     try:
@@ -47,8 +60,9 @@ def check_configured_models(
     ollama_connected: bool = True,
 ) -> dict[str, Any]:
     """config/models.yaml の3役割モデル設定と Ollama 側の導入状況を照合して返す。"""
-    cfg = config.load_models_config()
+    cfg, cfg_status = config.load_models_config_with_status()
     agents_cfg = cfg.get("agents", {})
+    fallback_roles = set(cfg_status.get("fallback_roles", []))
     roles: dict[str, dict[str, Any]] = {}
     missing_models: list[str] = []
 
@@ -64,11 +78,13 @@ def check_configured_models(
         roles[role] = {
             "model": model_name,
             "available": available,
+            "using_default": role in fallback_roles,
         }
 
     return {
         "roles": roles,
         "missing_models": missing_models,
+        "config_status": cfg_status,
     }
 
 
@@ -478,9 +494,13 @@ def _flatten_board_with_ids(
     for cat in db.CATEGORIES:
         for raw_item in current_board.get(cat, []):
             if isinstance(raw_item, dict):
+                item_id = raw_item.get("id")
+                raw_version = raw_item.get("version")
                 content = str(raw_item.get("content", "")).strip()
                 is_locked = bool(raw_item.get("is_locked", False))
             else:
+                item_id = None
+                raw_version = None
                 content = str(raw_item).strip()
                 is_locked = False
             if not content:
@@ -489,6 +509,10 @@ def _flatten_board_with_ids(
             seq += 1
             entry = {
                 "bid": bid,
+                "item_id": str(item_id) if item_id else None,
+                "version": int(raw_version) if raw_version is not None else None,
+                "orig_category": cat,
+                "orig_content": content,
                 "category": cat,
                 "content": content,
                 "is_locked": is_locked,
@@ -503,7 +527,7 @@ def _apply_scribe_delta(
     parsed: dict[str, Any],
     latest_text: str,
     prev_utterances: list[dict[str, Any]],
-) -> dict[str, list[str]]:
+) -> ScribeBoardResult:
     """LLMの差分JSONを検証付きで適用し、無関係な既存項目の分類変更や削除を遮断する。"""
     entries, by_id = _flatten_board_with_ids(current_board)
     has_change_intent = _has_explicit_board_change_intent(latest_text)
@@ -570,22 +594,53 @@ def _apply_scribe_delta(
     seen_norms_by_cat: dict[str, set[str]] = {c: set() for c in db.CATEGORIES}
     existing_norms: set[str] = set()
     kept_entries: list[dict[str, Any]] = []
+    op_removes: list[dict[str, Any]] = []
+    op_mutations: list[dict[str, Any]] = []
     for entry in entries:
         bid = entry["bid"]
         if bid in remove_ids:
+            op_removes.append(
+                {
+                    "item_id": entry["item_id"],
+                    "item_version": entry["version"],
+                    "category": entry["orig_category"],
+                    "content": entry["orig_content"],
+                }
+            )
             continue
         cat = entry["category"]
         norm = _norm_board_text(entry["content"])
         if bid in mutated_ids and (
             norm in seen_norms_by_cat[cat] or norm in unmutated_norms_by_cat[cat]
         ):
+            op_removes.append(
+                {
+                    "item_id": entry["item_id"],
+                    "item_version": entry["version"],
+                    "category": entry["orig_category"],
+                    "content": entry["orig_content"],
+                }
+            )
             continue
+        if bid in mutated_ids:
+            op_mutations.append(
+                {
+                    "op": "move" if cat != entry["orig_category"] else "update",
+                    "item_id": entry["item_id"],
+                    "item_version": entry["version"],
+                    "from_category": entry["orig_category"],
+                    "orig_content": entry["orig_content"],
+                    "to_category": cat,
+                    "new_content": entry["content"],
+                }
+            )
         seen_norms_by_cat[cat].add(norm)
         existing_norms.add(norm)
         kept_entries.append(entry)
         out[cat].append(entry["content"])
 
     # add の適用（既存項目の重複・無関係な既存項目の言い換え複製を防止）
+    op_adds: list[dict[str, str]] = []
     raw_adds = parsed.get("add", [])
     if isinstance(raw_adds, list):
         for add_item in raw_adds:
@@ -613,8 +668,16 @@ def _apply_scribe_delta(
 
             existing_norms.add(norm)
             out[cat].append(content)
+            op_adds.append({"category": cat, "content": content})
 
-    return out
+    return ScribeBoardResult(
+        out,
+        scribe_ops={
+            "removes": op_removes,
+            "mutations": op_mutations,
+            "adds": op_adds,
+        },
+    )
 
 
 def _safe_merge_full_board_fallback(
@@ -622,7 +685,7 @@ def _safe_merge_full_board_fallback(
     parsed: dict[str, Any],
     latest_text: str,
     prev_utterances: list[dict[str, Any]],
-) -> dict[str, list[str]]:
+) -> ScribeBoardResult:
     """LLMが旧来の全量4分類JSONを返した場合でも、無関係な既存項目の分類変更・削除を防ぐ安全マージ。"""
     entries, _ = _flatten_board_with_ids(current_board)
     has_change_intent = _has_explicit_board_change_intent(latest_text)
@@ -638,6 +701,8 @@ def _safe_merge_full_board_fallback(
 
     out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
     existing_norms: set[str] = set()
+    op_mutations: list[dict[str, Any]] = []
+    op_adds: list[dict[str, str]] = []
     for entry in entries:
         norm = _norm_board_text(entry["content"])
         target_cat = entry["category"]
@@ -652,6 +717,17 @@ def _safe_merge_full_board_fallback(
                 and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
             ):
                 target_cat = proposed_cat
+                op_mutations.append(
+                    {
+                        "op": "move",
+                        "item_id": entry["item_id"],
+                        "item_version": entry["version"],
+                        "from_category": entry["orig_category"],
+                        "orig_content": entry["orig_content"],
+                        "to_category": target_cat,
+                        "new_content": entry["content"],
+                    }
+                )
         existing_norms.add(norm)
         out[target_cat].append(entry["content"])
 
@@ -669,8 +745,12 @@ def _safe_merge_full_board_fallback(
             if _is_utterance_related_to_item(latest_text, cleaned, prev_utterances):
                 existing_norms.add(norm)
                 out[cat].append(cleaned)
+                op_adds.append({"category": cat, "content": cleaned})
 
-    return out
+    return ScribeBoardResult(
+        out,
+        scribe_ops={"removes": [], "mutations": op_mutations, "adds": op_adds},
+    )
 
 
 def _slice_utterances_before(
@@ -730,9 +810,12 @@ def run_scribe(
     latest_utterance: dict[str, Any] | None = None,
 ) -> dict[str, list[str]]:
     plain = _plain_board(current_board)
+    noop_result = ScribeBoardResult(
+        plain, scribe_ops={"removes": [], "mutations": [], "adds": []}
+    )
     target_utterance = latest_utterance or (utterances[-1] if utterances else None)
     if target_utterance is None:
-        return plain
+        return noop_result
 
     if latest_utterance is not None:
         prev_utterances = _slice_utterances_before(utterances, target_utterance)
@@ -750,7 +833,7 @@ def run_scribe(
     latest_text = str(target_utterance.get("text", "")).strip()
     latest_speaker = str(target_utterance.get("speaker", "参加者")).strip() or "参加者"
     if is_skippable_scribe_utterance(latest_text, latest_speaker):
-        return plain
+        return noop_result
 
     entries, _ = _flatten_board_with_ids(current_board)
     if entries:
@@ -794,13 +877,13 @@ def run_scribe(
         model_override=model_override,
     )
     if not isinstance(parsed, dict):
-        return plain
+        return noop_result
 
     if any(k in parsed for k in ("add", "move", "update", "remove")):
         return _apply_scribe_delta(current_board, parsed, latest_text, prev_utterances)
     if any(cat in parsed for cat in db.CATEGORIES):
         return _safe_merge_full_board_fallback(current_board, parsed, latest_text, prev_utterances)
-    return plain
+    return noop_result
 
 
 def _build_facilitator_trigger(
