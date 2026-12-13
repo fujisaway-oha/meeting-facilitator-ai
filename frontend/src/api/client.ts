@@ -11,6 +11,7 @@ export interface BoardItem {
   content: string;
   is_locked: boolean;
   carried_over: boolean;
+  version?: number;
 }
 
 export type BoardMap = Record<BoardItem["category"], BoardItem[]>;

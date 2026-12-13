@@ -68,3 +68,36 @@ test("resolveBoardItemSubmitError keeps editing state on non-item-conflict error
   assert.equal(res3.isBoardItemConflict, false);
   assert.equal(res3.nextEditingItemId, null);
 });
+
+test("resolveBoardItemSubmitError keeps item ID and updates version on multi-device version conflict", () => {
+  const latestBoard = sampleBoard();
+  const latestItem = {
+    id: "dec-1",
+    category: "decisions" as const,
+    content: "公開日 17日",
+    is_locked: true,
+    carried_over: false,
+    version: 2,
+  };
+  const err = new ApiError(
+    "他の端末でこの議事項目が先に更新されました。",
+    409,
+    "board_item_version_conflict",
+    {
+      detail: "他の端末でこの議事項目が先に更新されました。",
+      error_code: "board_item_version_conflict",
+      current_item: latestItem,
+      board: latestBoard,
+    },
+  );
+
+  const res = resolveBoardItemSubmitError(err, "dec-1", 1);
+  assert.equal(res.isBoardItemConflict, true);
+  assert.equal(res.conflictType, "version_conflict");
+  assert.equal(res.nextEditingItemId, "dec-1");
+  assert.equal(res.nextEditingItemVersion, 2);
+  assert.equal(res.submitButtonLabel, "最新内容を確認して上書き保存");
+  assert.ok(res.conflictNotice?.includes("公開日 17日"));
+  assert.deepEqual(res.refreshedBoard, latestBoard);
+  assert.deepEqual(res.latestItem, latestItem);
+});
