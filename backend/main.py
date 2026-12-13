@@ -974,13 +974,25 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
     _ensure_meeting_active(meeting_id)
     if not body.content.strip():
         raise HTTPException(status_code=400, detail="項目内容を入力してください。")
-    board = db.upsert_manual_board_item(
-        meeting_id=meeting_id,
-        category=body.category,
-        content=body.content,
-        item_id=body.item_id,
-        is_locked=body.is_locked,
-    )
+    try:
+        board = db.upsert_manual_board_item(
+            meeting_id=meeting_id,
+            category=body.category,
+            content=body.content,
+            item_id=body.item_id,
+            is_locked=body.is_locked,
+        )
+    except db.BoardItemNotFoundError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "error_code": "board_item_conflict",
+                "board": db.get_meeting_detail(meeting_id)["board"],
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     await ws_manager.broadcast(meeting_id, "board.updated", {"board": board})
     return {"board": board}
 

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
-import math
 from pathlib import Path
 from typing import Any
 
@@ -77,10 +78,41 @@ def _hydrate_agenda_row(row: sqlite3.Row, now_dt: datetime) -> dict[str, Any]:
     }
 
 
+class BoardVersionConflictError(RuntimeError):
+    """書記同期時にボード版数が一致せず、最新状態への再評価が必要な場合のエラー。"""
+
+    def __init__(self, meeting_id: str, expected_version: int, actual_version: int) -> None:
+        super().__init__(
+            f"Board version conflict for meeting {meeting_id}: expected {expected_version}, actual {actual_version}"
+        )
+        self.meeting_id = meeting_id
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+
+
+class BoardItemNotFoundError(KeyError):
+    """更新対象の議事ボード項目が存在しない場合のエラー。"""
+
+    def __str__(self) -> str:
+        if self.args:
+            return str(self.args[0])
+        return super().__str__()
+
+
+class _AutoClosingConnection(sqlite3.Connection):
+    """with ブロック終了時にトランザクション完了と接続クローズを確実に行うSQLite接続。"""
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 def get_conn() -> sqlite3.Connection:
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     db_path: Path = config.DATA_DIR / "app.db"
-    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    conn = sqlite3.connect(str(db_path), timeout=15.0, factory=_AutoClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -106,6 +138,7 @@ def init_db() -> None:
                 duration_minutes INTEGER NOT NULL DEFAULT 60,
                 status TEXT NOT NULL DEFAULT 'active',
                 summary_markdown TEXT NOT NULL DEFAULT '',
+                board_version INTEGER NOT NULL DEFAULT 0,
                 started_at TEXT NOT NULL,
                 ended_at TEXT
             );
@@ -157,6 +190,15 @@ def init_db() -> None:
             );
             """
         )
+
+        meeting_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(meetings)").fetchall()
+        }
+        if "board_version" not in meeting_cols:
+            conn.execute(
+                "ALTER TABLE meetings ADD COLUMN board_version INTEGER NOT NULL DEFAULT 0"
+            )
 
         row = conn.execute("SELECT id FROM projects LIMIT 1").fetchone()
         if row is None:
@@ -741,50 +783,268 @@ def add_utterance(
     }
 
 
-def sync_board_from_scribe(meeting_id: str, new_board: dict[str, list[str]]) -> dict[str, list[dict[str, Any]]]:
-    """Single-Writer原則：手動ロック済み(is_locked=1)の項目は保護し、非ロック項目のみ書記AIの出力で更新する。"""
+def _norm_board_content(text: str) -> str:
+    return re.sub(r"[\s\u3000]+", "", text.strip())
+
+
+def _extract_board_entries(
+    board: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {cat: [] for cat in CATEGORIES}
+    for cat in CATEGORIES:
+        for item in board.get(cat, []):
+            if isinstance(item, dict):
+                content = str(item.get("content", "")).strip()
+                is_locked = bool(item.get("is_locked", False))
+            else:
+                content = str(item).strip()
+                is_locked = False
+            if not content:
+                continue
+            out[cat].append(
+                {
+                    "norm": _norm_board_content(content),
+                    "content": content,
+                    "is_locked": is_locked,
+                }
+            )
+    return out
+
+
+def rebase_scribe_board(
+    base_board: dict[str, Any],
+    proposed_board: dict[str, list[str]],
+    latest_board: dict[str, Any],
+) -> dict[str, list[str]]:
+    """推論前スナップショットと推論結果の差分を抽出し、最新の議事ボードへ競合安全に再適用する（#40）。"""
+    base_entries = _extract_board_entries(base_board)
+    proposed_entries = _extract_board_entries(proposed_board)
+    latest_entries = _extract_board_entries(latest_board)
+
+    removed_by_cat: dict[str, list[dict[str, Any]]] = {cat: [] for cat in CATEGORIES}
+    added_by_cat: dict[str, list[dict[str, Any]]] = {cat: [] for cat in CATEGORIES}
+
+    for cat in CATEGORIES:
+        rem_proposed = list(proposed_entries[cat])
+        for b_item in base_entries[cat]:
+            match_idx = next(
+                (i for i, p in enumerate(rem_proposed) if p["norm"] == b_item["norm"]),
+                None,
+            )
+            if match_idx is not None:
+                rem_proposed.pop(match_idx)
+            else:
+                removed_by_cat[cat].append(b_item)
+        added_by_cat[cat].extend(rem_proposed)
+
+    # 削除＋別カテゴリ追加のペアをカテゴリ移動として検出する
+    moves: list[tuple[str, str, str, str]] = []
+    for from_cat in CATEGORIES:
+        remaining_removed: list[dict[str, Any]] = []
+        for rem_item in removed_by_cat[from_cat]:
+            moved_to: str | None = None
+            moved_content = rem_item["content"]
+            for to_cat in CATEGORIES:
+                if to_cat == from_cat:
+                    continue
+                add_idx = next(
+                    (
+                        i
+                        for i, add_item in enumerate(added_by_cat[to_cat])
+                        if add_item["norm"] == rem_item["norm"]
+                    ),
+                    None,
+                )
+                if add_idx is not None:
+                    matched_add = added_by_cat[to_cat].pop(add_idx)
+                    moved_to = to_cat
+                    moved_content = matched_add["content"]
+                    break
+            if moved_to is not None:
+                moves.append((from_cat, moved_to, rem_item["norm"], moved_content))
+            else:
+                remaining_removed.append(rem_item)
+        removed_by_cat[from_cat] = remaining_removed
+
+    working: dict[str, list[dict[str, Any]]] = {
+        cat: [dict(entry) for entry in latest_entries[cat]]
+        for cat in CATEGORIES
+    }
+
+    # 1. カテゴリ移動（最新ボード上で同一カテゴリの未ロック項目として残っている場合のみ）
+    for from_cat, to_cat, norm, new_content in moves:
+        target_idx = next(
+            (
+                i
+                for i, entry in enumerate(working[from_cat])
+                if entry["norm"] == norm and not entry["is_locked"]
+            ),
+            None,
+        )
+        if target_idx is None:
+            continue
+        working[from_cat].pop(target_idx)
+        new_norm = _norm_board_content(new_content)
+        if not any(entry["norm"] == new_norm for entry in working[to_cat]):
+            working[to_cat].append(
+                {"norm": new_norm, "content": new_content, "is_locked": False}
+            )
+
+    # 2. 削除（最新ボード上で未ロックのまま残っている場合のみ）
+    for cat in CATEGORIES:
+        for rem_item in removed_by_cat[cat]:
+            target_idx = next(
+                (
+                    i
+                    for i, entry in enumerate(working[cat])
+                    if entry["norm"] == rem_item["norm"] and not entry["is_locked"]
+                ),
+                None,
+            )
+            if target_idx is not None:
+                working[cat].pop(target_idx)
+
+    # 3. 追加（最新ボードの当該カテゴリに未存在の場合のみ）
+    for cat in CATEGORIES:
+        norms_in_cat = {entry["norm"] for entry in working[cat]}
+        for add_item in added_by_cat[cat]:
+            if add_item["norm"] in norms_in_cat:
+                continue
+            norms_in_cat.add(add_item["norm"])
+            working[cat].append(
+                {
+                    "norm": add_item["norm"],
+                    "content": add_item["content"],
+                    "is_locked": False,
+                }
+            )
+
+    return {cat: [entry["content"] for entry in working[cat]] for cat in CATEGORIES}
+
+
+def sync_board_from_scribe(
+    meeting_id: str,
+    new_board: dict[str, list[str]],
+    expected_version: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Single-Writer原則：手動ロック済み(is_locked=1)の項目は保護し、非ロック項目のみIDを維持しつつ差分同期する。"""
     now = _now_iso()
     with get_conn() as conn:
+        if expected_version is not None:
+            cur = conn.execute(
+                """
+                UPDATE meetings
+                SET board_version = board_version + 1
+                WHERE id = ? AND board_version = ?
+                """,
+                (meeting_id, int(expected_version)),
+            )
+            if cur.rowcount == 0:
+                row = conn.execute(
+                    "SELECT board_version FROM meetings WHERE id = ?",
+                    (meeting_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Meeting not found: {meeting_id}")
+                raise BoardVersionConflictError(
+                    meeting_id,
+                    int(expected_version),
+                    int(row["board_version"]),
+                )
+        else:
+            cur = conn.execute(
+                "UPDATE meetings SET board_version = board_version + 1 WHERE id = ?",
+                (meeting_id,),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Meeting not found: {meeting_id}")
+
         locked_rows = conn.execute(
             "SELECT category, content FROM board_items WHERE meeting_id = ? AND is_locked = 1",
             (meeting_id,),
         ).fetchall()
         locked_pairs = {(r["category"], r["content"].strip()) for r in locked_rows}
 
-        carried_rows = conn.execute(
+        unlocked_rows = conn.execute(
             """
-            SELECT category, content, carried_from_meeting_id
+            SELECT id, category, content, carried_from_meeting_id, updated_at
             FROM board_items
-            WHERE meeting_id = ? AND is_locked = 0 AND carried_from_meeting_id IS NOT NULL
+            WHERE meeting_id = ? AND is_locked = 0
+            ORDER BY updated_at ASC, rowid ASC
             """,
             (meeting_id,),
         ).fetchall()
-        carried_pair_map = {
-            (r["category"], r["content"].strip()): r["carried_from_meeting_id"]
-            for r in carried_rows
-        }
-        carried_content_map = {
-            r["content"].strip(): r["carried_from_meeting_id"] for r in carried_rows
-        }
 
-        conn.execute(
-            "DELETE FROM board_items WHERE meeting_id = ? AND is_locked = 0",
-            (meeting_id,),
-        )
-
+        desired_items: list[tuple[str, str]] = []
         for cat in CATEGORIES:
             for item_text in new_board.get(cat, []):
                 cleaned = str(item_text).strip()
                 if not cleaned or (cat, cleaned) in locked_pairs:
                     continue
-                carried_from = carried_pair_map.get((cat, cleaned)) or carried_content_map.get(cleaned)
+                desired_items.append((cat, cleaned))
+
+        remaining_existing = list(unlocked_rows)
+        unmatched_desired: list[tuple[str, str]] = []
+
+        # Pass 1: 同一 (category, content) の既存非ロック項目はIDと更新日時を維持して残す
+        for cat, cleaned in desired_items:
+            match_idx = next(
+                (
+                    i
+                    for i, row in enumerate(remaining_existing)
+                    if row["category"] == cat and row["content"].strip() == cleaned
+                ),
+                None,
+            )
+            if match_idx is not None:
+                remaining_existing.pop(match_idx)
+            else:
+                unmatched_desired.append((cat, cleaned))
+
+        # Pass 2: カテゴリ移動した同一文言項目は既存IDと引き継ぎ元を維持したままカテゴリを更新する
+        still_to_insert: list[tuple[str, str]] = []
+        for cat, cleaned in unmatched_desired:
+            move_idx = next(
+                (
+                    i
+                    for i, row in enumerate(remaining_existing)
+                    if row["content"].strip() == cleaned
+                ),
+                None,
+            )
+            if move_idx is not None:
+                moved_row = remaining_existing.pop(move_idx)
                 conn.execute(
                     """
-                    INSERT INTO board_items (id, meeting_id, category, content, is_locked, carried_from_meeting_id, updated_at)
-                    VALUES (?, ?, ?, ?, 0, ?, ?)
+                    UPDATE board_items
+                    SET category = ?, updated_at = ?
+                    WHERE id = ?
                     """,
-                    (str(uuid.uuid4()), meeting_id, cat, cleaned, carried_from, now),
+                    (cat, now, moved_row["id"]),
                 )
+            else:
+                still_to_insert.append((cat, cleaned))
+
+        carried_content_map = {
+            row["content"].strip(): row["carried_from_meeting_id"]
+            for row in remaining_existing
+            if row["carried_from_meeting_id"] is not None
+        }
+
+        # Pass 4: 不要になった既存非ロック項目のみ削除
+        for row in remaining_existing:
+            conn.execute("DELETE FROM board_items WHERE id = ?", (row["id"],))
+
+        # Pass 3: 新規追加項目のみ新しいIDで挿入
+        for cat, cleaned in still_to_insert:
+            carried_from = carried_content_map.get(cleaned)
+            conn.execute(
+                """
+                INSERT INTO board_items (id, meeting_id, category, content, is_locked, carried_from_meeting_id, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (str(uuid.uuid4()), meeting_id, cat, cleaned, carried_from, now),
+            )
 
     return get_meeting_detail(meeting_id)["board"]
 
@@ -801,7 +1061,7 @@ def upsert_manual_board_item(
     now = _now_iso()
     with get_conn() as conn:
         if item_id:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE board_items
                 SET category = ?, content = ?, is_locked = ?, updated_at = ?
@@ -809,6 +1069,10 @@ def upsert_manual_board_item(
                 """,
                 (category, content.strip(), int(is_locked), now, item_id, meeting_id),
             )
+            if cur.rowcount == 0:
+                raise BoardItemNotFoundError(
+                    "編集対象の議事項目はすでに削除または更新されたため保存できませんでした。最新のボードを確認して再編集してください。"
+                )
         else:
             conn.execute(
                 """
@@ -817,15 +1081,24 @@ def upsert_manual_board_item(
                 """,
                 (str(uuid.uuid4()), meeting_id, category, content.strip(), int(is_locked), now),
             )
+        conn.execute(
+            "UPDATE meetings SET board_version = board_version + 1 WHERE id = ?",
+            (meeting_id,),
+        )
     return get_meeting_detail(meeting_id)["board"]
 
 
 def delete_board_item(meeting_id: str, item_id: str) -> dict[str, list[dict[str, Any]]]:
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             "DELETE FROM board_items WHERE id = ? AND meeting_id = ?",
             (item_id, meeting_id),
         )
+        if cur.rowcount > 0:
+            conn.execute(
+                "UPDATE meetings SET board_version = board_version + 1 WHERE id = ?",
+                (meeting_id,),
+            )
     return get_meeting_detail(meeting_id)["board"]
 
 
