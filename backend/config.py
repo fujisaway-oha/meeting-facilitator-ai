@@ -38,9 +38,8 @@ def _default_models_config() -> dict[str, Any]:
     return {
         "ollama": {"request_timeout_sec": 90, "keep_alive": -1},
         "agents": {
-            "scribe": {"model": "llama3.1:latest", "temperature": 0.1},
-            "auditor": {"model": "llama3.1:latest", "temperature": 0.2, "interval_utterances": 5},
             "facilitator": {"model": "llama3.1:latest", "temperature": 0.4, "cooldown_sec": 300},
+            "scribe": {"model": "llama3.1:latest", "temperature": 0.1},
             "summarizer": {
                 "model": "llama3.1:latest",
                 "temperature": 0.2,
