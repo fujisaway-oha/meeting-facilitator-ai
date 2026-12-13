@@ -188,6 +188,21 @@ def init_db() -> None:
                 warned_at TEXT,
                 overtime_notified_at TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS scribe_jobs (
+                utterance_id TEXT PRIMARY KEY REFERENCES utterances(id) ON DELETE CASCADE,
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                seq_no INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                model TEXT,
+                use_mock INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_scribe_jobs_meeting_status
+                ON scribe_jobs (meeting_id, status, seq_no);
             """
         )
 
@@ -1137,6 +1152,14 @@ def complete_meeting_summary(
             """,
             (summary_markdown, now, meeting_id),
         )
+        conn.execute(
+            """
+            UPDATE scribe_jobs
+            SET status = 'skipped', updated_at = ?
+            WHERE meeting_id = ? AND status IN ('pending', 'processing')
+            """,
+            (now, meeting_id),
+        )
         return build_agenda_state(meeting_id, conn=conn)
 
 
@@ -1166,3 +1189,202 @@ def log_agent_run(
             """,
             (str(uuid.uuid4()), meeting_id, agent_role, model_name, latency_ms, int(success), _now_iso()),
         )
+
+
+def upsert_scribe_job(
+    *,
+    meeting_id: str,
+    utterance_id: str | None,
+    seq_no: int | None = None,
+    status: str = "pending",
+    model: str | None = None,
+    use_mock: bool = False,
+    last_error: str = "",
+) -> bool:
+    """発言単位の書記処理状態をSQLiteへ永続化する（#43）。DB未登録の擬似発言は安全にスキップする。"""
+    if not meeting_id or not utterance_id:
+        return False
+    now = _now_iso()
+    with get_conn() as conn:
+        u_row = conn.execute(
+            "SELECT seq_no FROM utterances WHERE id = ? AND meeting_id = ?",
+            (utterance_id, meeting_id),
+        ).fetchone()
+        if u_row is None:
+            return False
+        resolved_seq = int(u_row["seq_no"]) if seq_no is None else int(seq_no)
+        conn.execute(
+            """
+            INSERT INTO scribe_jobs (
+                utterance_id, meeting_id, seq_no, status, model, use_mock, last_error, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(utterance_id) DO UPDATE SET
+                status = excluded.status,
+                model = excluded.model,
+                use_mock = excluded.use_mock,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at
+            """,
+            (
+                utterance_id,
+                meeting_id,
+                resolved_seq,
+                status,
+                model,
+                int(bool(use_mock)),
+                last_error,
+                now,
+                now,
+            ),
+        )
+    return True
+
+
+def update_scribe_job_status(
+    utterance_id: str | None,
+    status: str,
+    last_error: str = "",
+) -> None:
+    if not utterance_id:
+        return
+    now = _now_iso()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE scribe_jobs
+            SET status = ?, last_error = ?, updated_at = ?
+            WHERE utterance_id = ?
+            """,
+            (status, last_error, now, utterance_id),
+        )
+
+
+def list_scribe_jobs(
+    *,
+    meeting_id: str | None = None,
+    statuses: tuple[str, ...] = ("pending", "processing"),
+    active_meetings_only: bool = True,
+) -> list[dict[str, Any]]:
+    if not statuses:
+        return []
+    placeholders = ", ".join("?" for _ in statuses)
+    where_clauses = [f"j.status IN ({placeholders})"]
+    params: list[Any] = list(statuses)
+    if meeting_id:
+        where_clauses.append("j.meeting_id = ?")
+        params.append(meeting_id)
+    if active_meetings_only:
+        where_clauses.append("m.status = 'active'")
+    where_sql = " AND ".join(where_clauses)
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT
+                j.utterance_id,
+                j.meeting_id,
+                j.seq_no AS job_seq_no,
+                j.status,
+                j.model,
+                j.use_mock,
+                j.last_error,
+                u.id AS u_id,
+                u.seq_no AS u_seq_no,
+                u.speaker,
+                u.text,
+                u.source,
+                u.created_at AS u_created_at
+            FROM scribe_jobs j
+            JOIN utterances u ON u.id = j.utterance_id
+            JOIN meetings m ON m.id = j.meeting_id
+            WHERE {where_sql}
+            ORDER BY j.meeting_id ASC, j.seq_no ASC
+            """,
+            params,
+        ).fetchall()
+
+    return [
+        {
+            "meeting_id": r["meeting_id"],
+            "status": r["status"],
+            "model": r["model"],
+            "use_mock": bool(r["use_mock"]),
+            "last_error": r["last_error"] or "",
+            "utterance": {
+                "id": r["u_id"],
+                "meeting_id": r["meeting_id"],
+                "seq_no": int(r["u_seq_no"]),
+                "speaker": r["speaker"],
+                "text": r["text"],
+                "source": r["source"],
+                "created_at": r["u_created_at"],
+            },
+        }
+        for r in rows
+    ]
+
+
+def reset_interrupted_scribe_jobs(meeting_id: str | None = None) -> list[dict[str, Any]]:
+    """再起動時に中断された processing ジョブを pending へ戻し、未処理分一覧を返す（#43）。"""
+    now = _now_iso()
+    with get_conn() as conn:
+        if meeting_id:
+            conn.execute(
+                """
+                UPDATE scribe_jobs
+                SET status = 'pending', updated_at = ?
+                WHERE meeting_id = ? AND status = 'processing'
+                  AND meeting_id IN (SELECT id FROM meetings WHERE status = 'active')
+                """,
+                (now, meeting_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE scribe_jobs
+                SET status = 'pending', updated_at = ?
+                WHERE status = 'processing'
+                  AND meeting_id IN (SELECT id FROM meetings WHERE status = 'active')
+                """,
+                (now,),
+            )
+    return list_scribe_jobs(
+        meeting_id=meeting_id,
+        statuses=("pending",),
+        active_meetings_only=True,
+    )
+
+
+def get_scribe_job_summary(meeting_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status IN ('pending', 'processing') THEN 1 ELSE 0 END), 0) AS pending_count,
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count
+            FROM scribe_jobs
+            WHERE meeting_id = ?
+            """,
+            (meeting_id,),
+        ).fetchone()
+        err_row = conn.execute(
+            """
+            SELECT last_error
+            FROM scribe_jobs
+            WHERE meeting_id = ? AND status = 'failed' AND last_error != ''
+            ORDER BY updated_at DESC, seq_no DESC
+            LIMIT 1
+            """,
+            (meeting_id,),
+        ).fetchone()
+    return {
+        "pending_count": int(row["pending_count"]) if row else 0,
+        "failed_count": int(row["failed_count"]) if row else 0,
+        "last_error": str(err_row["last_error"]) if err_row else "",
+    }
+
+
+def delete_scribe_jobs_for_meeting(meeting_id: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM scribe_jobs WHERE meeting_id = ?", (meeting_id,))

@@ -35,14 +35,36 @@ def load_models_config() -> dict[str, Any]:
             "scribe": {"model": "llama3.1:latest", "temperature": 0.1},
             "auditor": {"model": "llama3.1:latest", "temperature": 0.2, "interval_utterances": 5},
             "facilitator": {"model": "llama3.1:latest", "temperature": 0.4, "cooldown_sec": 300},
-            "summarizer": {"model": "llama3.1:latest", "temperature": 0.2},
+            "summarizer": {
+                "model": "llama3.1:latest",
+                "temperature": 0.2,
+                "num_ctx": 8192,
+                "max_input_chars": 12000,
+                "chunk_chars": 4500,
+            },
         },
     }
     if yaml is not None and CONFIG_PATH.is_file():
         try:
             loaded = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
             if isinstance(loaded, dict):
-                default_cfg.update(loaded)
+                ollama_loaded = loaded.get("ollama")
+                if isinstance(ollama_loaded, dict):
+                    default_cfg["ollama"] = {**default_cfg["ollama"], **ollama_loaded}
+                agents_loaded = loaded.get("agents")
+                if isinstance(agents_loaded, dict):
+                    merged_agents = dict(default_cfg["agents"])
+                    for role, role_cfg in agents_loaded.items():
+                        if isinstance(role_cfg, dict):
+                            base_role = merged_agents.get(role)
+                            if isinstance(base_role, dict):
+                                merged_agents[role] = {**base_role, **role_cfg}
+                            else:
+                                merged_agents[role] = dict(role_cfg)
+                    default_cfg["agents"] = merged_agents
+                for key, val in loaded.items():
+                    if key not in ("ollama", "agents"):
+                        default_cfg[key] = val
         except Exception:
             pass
     return default_cfg

@@ -2145,5 +2145,450 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
                 sys.modules.pop("backend.main", None)
 
 
+class TestIssue42SummarizerValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue42検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="まとめ検証会議",
+            agenda="1. 確認",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+        db.add_utterance(self.meeting_id, "テスト発言です", "参加者", "manual")
+
+    def tearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    def test_empty_or_invalid_ollama_response_retries_and_blocks_completion(self) -> None:
+        detail = db.get_meeting_detail(self.meeting_id)
+        invalid_payloads = [
+            {},
+            {"spoken_closing": "お疲れ様でした"},
+            {"spoken_closing": "", "next_actions": []},
+            {"spoken_closing": "お疲れ様でした", "next_actions": "なし"},
+            {"spoken_closing": "お疲れ様でした", "next_actions": ["valid", ""]},
+        ]
+
+        for bad in invalid_payloads:
+            with self.subTest(bad=bad):
+                with mock.patch.object(
+                    agents,
+                    "_call_ollama_json_with_retry",
+                    return_value=(bad, "gemma3:12b"),
+                ) as mocked:
+                    with self.assertRaises(agents.InvalidSummarizerResponseError):
+                        agents.run_summarizer(
+                            meeting_id=self.meeting_id,
+                            title=detail["meeting"]["title"],
+                            agenda=detail["meeting"]["agenda"],
+                            utterances=detail["utterances"],
+                            current_board=detail["board"],
+                            use_mock=False,
+                        )
+                self.assertEqual(mocked.call_count, 3)
+
+        # 不正応答後は会議が active のまま残っており、再実行で確定できること
+        after_fail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(after_fail["meeting"]["status"], "active")
+
+        valid_response = {
+            "spoken_closing": "本日の会議を終了します。",
+            "next_actions": ["【佐藤】6月10日までに資料共有"],
+        }
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            side_effect=[({}, "gemma3:12b"), (valid_response, "gemma3:12b")],
+        ) as mocked_retry:
+            res = agents.run_summarizer(
+                meeting_id=self.meeting_id,
+                title=after_fail["meeting"]["title"],
+                agenda=after_fail["meeting"]["agenda"],
+                utterances=after_fail["utterances"],
+                current_board=after_fail["board"],
+                use_mock=False,
+            )
+        self.assertEqual(mocked_retry.call_count, 2)
+        self.assertEqual(res["spoken_closing"], "本日の会議を終了します。")
+        self.assertEqual(res["next_actions"], ["【佐藤】6月10日までに資料共有"])
+
+    def test_urlopen_retry_logs_failure_on_invalid_json_schema(self) -> None:
+        detail = db.get_meeting_detail(self.meeting_id)
+
+        class _FakeResp:
+            def __init__(self, body: dict) -> None:
+                self._raw = json.dumps({"message": {"content": json.dumps(body)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> None:
+                return None
+
+        with mock.patch("urllib.request.urlopen", side_effect=[_FakeResp({}), _FakeResp({})]):
+            with self.assertRaises(RuntimeError):
+                agents._call_ollama_json_with_retry(
+                    self.meeting_id,
+                    "summarizer",
+                    [{"role": "user", "content": "hi"}],
+                    max_retries=1,
+                    validator=agents._validate_summarizer_response,
+                )
+
+        # 1回目が {} でも 2回目が正常なら成功すること
+        good_body = {"spoken_closing": "終了します。", "next_actions": []}
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=[_FakeResp({}), _FakeResp(good_body)],
+        ):
+            parsed, _ = agents._call_ollama_json_with_retry(
+                self.meeting_id,
+                "summarizer",
+                [{"role": "user", "content": "hi"}],
+                max_retries=1,
+                validator=agents._validate_summarizer_response,
+            )
+        self.assertEqual(parsed, good_body)
+
+    def test_explicit_empty_next_actions_is_accepted(self) -> None:
+        detail = db.get_meeting_detail(self.meeting_id)
+        with mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=(
+                {"spoken_closing": "本日は確認事項のみで終了します。", "next_actions": []},
+                "gemma3:12b",
+            ),
+        ):
+            res = agents.run_summarizer(
+                meeting_id=self.meeting_id,
+                title=detail["meeting"]["title"],
+                agenda=detail["meeting"]["agenda"],
+                utterances=detail["utterances"],
+                current_board=detail["board"],
+                use_mock=False,
+            )
+        self.assertEqual(res["spoken_closing"], "本日は確認事項のみで終了します。")
+        self.assertEqual(res["next_actions"], [])
+        self.assertIn("## ネクストアクション\n- なし", res["markdown_report"])
+
+
+class TestIssue43ScribeRestartRecovery(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue43検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="再起動復元テスト会議",
+            agenda="1. 進行",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        self._tmpdir.cleanup()
+
+    async def test_recover_pending_and_processing_jobs_without_duplicates_after_restart(self) -> None:
+        u1 = db.add_utterance(self.meeting_id, "ロゴは青に決定しました", "参加者", "stt")
+        u2 = db.add_utterance(self.meeting_id, "こんにちは", "参加者", "stt")
+        u3 = db.add_utterance(self.meeting_id, "公開日は7月5日に決定しました", "参加者", "stt")
+        u4 = db.add_utterance(self.meeting_id, "素材は来週送付予定です", "参加者", "stt")
+
+        # 再起動前の状態を模擬：u1=done, u2=skipped, u3=processing(処理中強制終了), u4=pending(待機中)
+        db.upsert_scribe_job(
+            meeting_id=self.meeting_id,
+            utterance_id=u1["id"],
+            seq_no=u1["seq_no"],
+            status="done",
+            use_mock=True,
+        )
+        db.sync_board_from_scribe(
+            self.meeting_id,
+            {"decisions": ["ロゴは青に決定しました"], "requests": [], "waiting_materials": [], "undecided": []},
+        )
+        db.upsert_scribe_job(
+            meeting_id=self.meeting_id,
+            utterance_id=u2["id"],
+            seq_no=u2["seq_no"],
+            status="skipped",
+            use_mock=False,
+        )
+        db.upsert_scribe_job(
+            meeting_id=self.meeting_id,
+            utterance_id=u3["id"],
+            seq_no=u3["seq_no"],
+            status="processing",
+            use_mock=True,
+        )
+        db.upsert_scribe_job(
+            meeting_id=self.meeting_id,
+            utterance_id=u4["id"],
+            seq_no=u4["seq_no"],
+            status="pending",
+            use_mock=True,
+        )
+
+        # 新しい Coordinator インスタンスでプロセス再起動を模擬
+        new_coordinator = scribe_queue.MeetingScribeCoordinator()
+        processed_ids: list[str] = []
+        orig_run_scribe = agents.run_scribe
+
+        def _spy_run_scribe(
+            meeting_id,
+            agenda,
+            utterances,
+            current_board,
+            model,
+            use_mock,
+            agenda_state,
+            latest_utterance,
+        ):
+            if latest_utterance:
+                processed_ids.append(latest_utterance["id"])
+            return orig_run_scribe(
+                meeting_id,
+                agenda,
+                utterances,
+                current_board,
+                model,
+                True,
+                agenda_state,
+                latest_utterance,
+            )
+
+        with mock.patch.object(agents, "run_scribe", side_effect=_spy_run_scribe):
+            recovered = new_coordinator.recover_pending_jobs(start_workers=True)
+            self.assertEqual(recovered, {"pending": 2, "failed": 0})
+            done = await new_coordinator.wait_for_meeting(self.meeting_id, timeout=3.0)
+            self.assertTrue(done)
+
+        # done(u1) と skipped(u2) は再実行されず、u3 -> u4 の順で1回ずつ処理されること
+        self.assertEqual(processed_ids, [u3["id"], u4["id"]])
+        summary = db.get_scribe_job_summary(self.meeting_id)
+        self.assertEqual(summary["pending_count"], 0)
+        self.assertEqual(summary["failed_count"], 0)
+
+        detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(
+            [it["content"] for it in detail["board"]["decisions"]],
+            ["ロゴは青に決定しました", "公開日は7月5日に決定しました"],
+        )
+        self.assertEqual(
+            [it["content"] for it in detail["board"]["waiting_materials"]],
+            ["素材は来週送付予定です"],
+        )
+
+    async def test_failed_job_persisted_across_restart_blocks_summarize_until_resolved(self) -> None:
+        u1 = db.add_utterance(self.meeting_id, "予算は500万円で決定しました", "参加者", "stt")
+        db.upsert_scribe_job(
+            meeting_id=self.meeting_id,
+            utterance_id=u1["id"],
+            seq_no=u1["seq_no"],
+            status="failed",
+            use_mock=True,
+            last_error="Ollama接続エラー",
+        )
+
+        # 再起動後、failed ジョブが検知・復元され、依然失敗する場合は確定を止めて通知すること
+        coord_after_restart = scribe_queue.MeetingScribeCoordinator()
+        recovered = coord_after_restart.recover_pending_jobs(start_workers=True)
+        self.assertEqual(recovered, {"pending": 0, "failed": 1})
+        self.assertEqual(coord_after_restart.failed_count(self.meeting_id), 1)
+        summary = db.get_scribe_job_summary(self.meeting_id)
+        self.assertEqual(summary["failed_count"], 1)
+        self.assertEqual(summary["last_error"], "Ollama接続エラー")
+
+        with mock.patch.object(agents, "run_scribe", side_effect=RuntimeError("Ollama依然停止中")):
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx:
+                await coord_after_restart.ensure_ready_for_summarize(self.meeting_id, timeout=2.0)
+        self.assertEqual(ctx.exception.reason, "failed")
+        self.assertEqual(ctx.exception.failed_count, 1)
+        self.assertIn("Ollama依然停止中", str(ctx.exception))
+
+        # 復旧後に再実行すると確定可能になり、ボードへも反映されること
+        await coord_after_restart.ensure_ready_for_summarize(self.meeting_id, timeout=2.0)
+        detail = db.get_meeting_detail(self.meeting_id)
+        self.assertEqual(
+            [it["content"] for it in detail["board"]["decisions"]],
+            ["予算は500万円で決定しました"],
+        )
+        self.assertEqual(db.get_scribe_job_summary(self.meeting_id)["failed_count"], 0)
+
+
+class TestIssue47LongMeetingSummarizer(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_config_path = config.CONFIG_PATH
+        config.DATA_DIR = Path(self._tmpdir.name)
+        db.init_db()
+        project = db.create_project("Issue47検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="長時間会議検証",
+            agenda="1. 冒頭 / 2. 中盤 / 3. 終盤",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    def tearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.CONFIG_PATH = self._orig_config_path
+        self._tmpdir.cleanup()
+
+    def test_long_meeting_chunks_and_preserves_opening_middle_closing_decisions(self) -> None:
+        from tests.verify_long_meeting_summarizer import build_synthetic_long_meeting
+
+        scenario = build_synthetic_long_meeting(total_utterances=60)
+        seen_calls: list[dict] = []
+
+        def _fake_ollama(
+            meeting_id,
+            role,
+            messages,
+            model_override=None,
+            max_retries=2,
+            validator=None,
+            options_override=None,
+        ):
+            user_content = messages[-1]["content"]
+            seen_calls.append({"user_content": user_content, "options_override": options_override})
+            if "【対象区間】" in user_content:
+                decisions: list[str] = []
+                actions: list[str] = []
+                if "ミドリポータル" in user_content:
+                    decisions.append("新ポータル名称はミドリポータルに決定")
+                    actions.append("【佐藤】6月10日までにトップ画面仕様書を共有")
+                if "お問い合わせフォーム" in user_content:
+                    decisions.append("お問い合わせフォームはメール通知＋管理画面一覧で決定")
+                    actions.append("【鈴木】6月18日までにワイヤーフレームを提出")
+                if "負荷テスト" in user_content:
+                    decisions.append("公開前の負荷テストと本番リハーサル実施を決定")
+                    actions.append("【高橋】6月25日までに検証環境を構築して報告")
+                return (
+                    {
+                        "decisions": decisions,
+                        "action_items": actions,
+                        "key_points": ["区間確認済み"],
+                    },
+                    "gemma3:12b",
+                )
+
+            # 最終統合（Reduce）は中間サマリーの内容を引き継いで返す
+            integrated_actions: list[str] = []
+            for name, line in (
+                ("佐藤", "【佐藤】6月10日までにトップ画面仕様書を共有"),
+                ("鈴木", "【鈴木】6月18日までにワイヤーフレームを提出"),
+                ("高橋", "【高橋】6月25日までに検証環境を構築して報告"),
+            ):
+                if name in user_content:
+                    integrated_actions.append(line)
+            return (
+                {
+                    "spoken_closing": "冒頭から終盤までの決定事項と担当・期限を整理しました。",
+                    "next_actions": integrated_actions,
+                },
+                "gemma3:12b",
+            )
+
+        with mock.patch.object(
+            agents,
+            "_resolve_summarizer_limits",
+            return_value={"num_ctx": 8192, "max_input_chars": 2200, "chunk_chars": 1200},
+        ), mock.patch.object(agents, "_call_ollama_json_with_retry", side_effect=_fake_ollama):
+            res = agents.run_summarizer(
+                meeting_id=self.meeting_id,
+                title=scenario["title"],
+                agenda=scenario["agenda"],
+                utterances=scenario["utterances"],
+                current_board=scenario["board"],
+                use_mock=False,
+            )
+
+        meta = res["summary_meta"]
+        self.assertTrue(meta["chunked"])
+        self.assertEqual(meta["strategy"], "chunked")
+        self.assertGreaterEqual(meta["chunk_count"], 2)
+        self.assertIn("分割", meta["notice"])
+        self.assertTrue(all((c["options_override"] or {}).get("num_ctx") == 8192 for c in seen_calls))
+
+        joined_actions = "\n".join(res["next_actions"])
+        for marker in scenario["expected_markers"]:
+            self.assertIn(marker["owner"], joined_actions)
+            self.assertIn(marker["deadline"], joined_actions)
+            self.assertIn(marker["decision"], res["markdown_report"])
+
+    def test_chunk_failure_blocks_completion_without_silent_omission(self) -> None:
+        from tests.verify_long_meeting_summarizer import build_synthetic_long_meeting
+
+        scenario = build_synthetic_long_meeting(total_utterances=40)
+        with mock.patch.object(
+            agents,
+            "_resolve_summarizer_limits",
+            return_value={"num_ctx": 8192, "max_input_chars": 1500, "chunk_chars": 900},
+        ), mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            side_effect=RuntimeError("chunk timeout"),
+        ):
+            with self.assertRaises(RuntimeError):
+                agents.run_summarizer(
+                    meeting_id=self.meeting_id,
+                    title=scenario["title"],
+                    agenda=scenario["agenda"],
+                    utterances=scenario["utterances"],
+                    current_board=scenario["board"],
+                    use_mock=False,
+                )
+
+    def test_short_meeting_uses_single_pass_with_num_ctx(self) -> None:
+        captured_options: list[dict | None] = []
+
+        def _fake_single(
+            meeting_id,
+            role,
+            messages,
+            model_override=None,
+            max_retries=2,
+            validator=None,
+            options_override=None,
+        ):
+            captured_options.append(options_override)
+            return (
+                {"spoken_closing": "短時間会議を完了しました。", "next_actions": ["【佐藤】確認"]},
+                "gemma3:12b",
+            )
+
+        with mock.patch.object(agents, "_call_ollama_json_with_retry", side_effect=_fake_single):
+            res = agents.run_summarizer(
+                meeting_id=self.meeting_id,
+                title="短時間会議",
+                agenda="1. 確認",
+                utterances=[{"seq_no": 1, "speaker": "佐藤", "text": "問題ありません"}],
+                current_board={"decisions": [], "requests": [], "waiting_materials": [], "undecided": []},
+                use_mock=False,
+            )
+        self.assertFalse(res["summary_meta"]["chunked"])
+        self.assertEqual(res["summary_meta"]["strategy"], "single_pass")
+        self.assertIsNone(res["summary_meta"]["notice"])
+        self.assertEqual(captured_options, [{"num_ctx": 8192}])
+
+
 if __name__ == "__main__":
     unittest.main()

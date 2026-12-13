@@ -4,9 +4,13 @@ import json
 import re
 import time
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from backend import config, db, personas
+
+
+class InvalidSummarizerResponseError(RuntimeError):
+    """まとめ役LLMの応答が必須項目（spoken_closing / next_actions）を満たさない場合のエラー（#42）。"""
 
 
 def check_ollama() -> dict[str, Any]:
@@ -85,10 +89,15 @@ def _call_ollama_json_with_retry(
     messages: list[dict[str, str]],
     model_override: str | None = None,
     max_retries: int = 2,
+    validator: Callable[[Any], Any] | None = None,
+    options_override: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     model, temp, timeout, keep_alive = _resolve_agent_params(role, model_override)
     url = f"{config.OLLAMA_BASE_URL}/api/chat"
     last_err: Exception | None = None
+    options: dict[str, Any] = {"temperature": temp}
+    if options_override:
+        options.update(options_override)
 
     for _ in range(max_retries + 1):
         started = time.perf_counter()
@@ -97,7 +106,7 @@ def _call_ollama_json_with_retry(
             "stream": False,
             "format": "json",
             "keep_alive": keep_alive,
-            "options": {"temperature": temp},
+            "options": options,
             "messages": messages,
         }
         req = urllib.request.Request(
@@ -110,6 +119,8 @@ def _call_ollama_json_with_retry(
             with urllib.request.urlopen(req, timeout=timeout) as res:
                 raw = json.loads(res.read().decode("utf-8"))
             parsed = json.loads(raw.get("message", {}).get("content", "{}"))
+            if validator is not None:
+                validator(parsed)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             db.log_agent_run(meeting_id, role, model, elapsed_ms, True)
             return parsed, model
@@ -1201,6 +1212,210 @@ def run_voice_turn(
     }
 
 
+def _validate_summarizer_response(parsed: Any) -> tuple[str, list[str]]:
+    """まとめ役応答の必須項目（spoken_closing, next_actions）の有無・型・内容を検証する（#42）。"""
+    if not isinstance(parsed, dict):
+        raise ValueError("まとめ役の応答がJSONオブジェクトではありません。")
+
+    if "spoken_closing" not in parsed:
+        raise ValueError("まとめ役の応答に必須項目 'spoken_closing' がありません。")
+    raw_closing = parsed.get("spoken_closing")
+    if not isinstance(raw_closing, str) or not raw_closing.strip():
+        raise ValueError("まとめ役の 'spoken_closing' は空でない文字列である必要があります。")
+
+    if "next_actions" not in parsed:
+        raise ValueError("まとめ役の応答に必須項目 'next_actions' がありません。")
+    raw_actions = parsed.get("next_actions")
+    if not isinstance(raw_actions, list):
+        raise ValueError("まとめ役の 'next_actions' は文字列の配列である必要があります。")
+
+    cleaned_actions: list[str] = []
+    for idx, item in enumerate(raw_actions):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"まとめ役の 'next_actions[{idx}]' は空でない文字列である必要があります。"
+            )
+        cleaned_actions.append(item.strip())
+
+    return raw_closing.strip(), cleaned_actions
+
+
+def _validate_chunk_summary_response(parsed: Any) -> dict[str, list[str]]:
+    """長時間会議の分割要約応答（decisions / action_items / key_points）を検証する（#47）。"""
+    if not isinstance(parsed, dict):
+        raise ValueError("分割要約の応答がJSONオブジェクトではありません。")
+
+    out: dict[str, list[str]] = {}
+    for field_name in ("decisions", "action_items", "key_points"):
+        if field_name not in parsed:
+            raise ValueError(f"分割要約の応答に必須項目 '{field_name}' がありません。")
+        raw_list = parsed.get(field_name)
+        if not isinstance(raw_list, list):
+            raise ValueError(f"分割要約の '{field_name}' は文字列の配列である必要があります。")
+        cleaned: list[str] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"分割要約の '{field_name}[{idx}]' は空でない文字列である必要があります。"
+                )
+            cleaned.append(item.strip())
+        out[field_name] = cleaned
+    return out
+
+
+def _resolve_summarizer_limits() -> dict[str, int]:
+    cfg = config.load_models_config()
+    role_cfg = cfg.get("agents", {}).get("summarizer", {})
+    if not isinstance(role_cfg, dict):
+        role_cfg = {}
+
+    def _pos_int(key: str, default_val: int, min_val: int) -> int:
+        try:
+            return max(min_val, int(role_cfg.get(key, default_val)))
+        except (TypeError, ValueError):
+            return default_val
+
+    return {
+        "num_ctx": _pos_int("num_ctx", 8192, 512),
+        "max_input_chars": _pos_int("max_input_chars", 12000, 500),
+        "chunk_chars": _pos_int("chunk_chars", 4500, 300),
+    }
+
+
+def _split_utterances_into_chunks(
+    utterances: list[dict[str, Any]],
+    max_chunk_chars: int,
+) -> list[list[dict[str, Any]]]:
+    """発言ログを時系列順のまま文字数上限以内のチャンクへ分割する（#47）。"""
+    if not utterances:
+        return []
+    limit = max(200, int(max_chunk_chars))
+    chunks: list[list[dict[str, Any]]] = []
+    current_chunk: list[dict[str, Any]] = []
+    current_chars = 0
+
+    for u in utterances:
+        line = _format_utterances([u])
+        line_len = len(line) + (1 if current_chunk else 0)
+        if current_chunk and current_chars + line_len > limit:
+            chunks.append(current_chunk)
+            current_chunk = [u]
+            current_chars = len(line)
+        else:
+            current_chunk.append(u)
+            current_chars += line_len
+
+    if current_chunk:
+        chunks.append(current_chunk)
+    return chunks
+
+
+def _invoke_summarizer_json(
+    meeting_id: str,
+    messages: list[dict[str, str]],
+    *,
+    model_override: str | None,
+    validator: Callable[[Any], Any],
+    num_ctx: int,
+    max_validation_retries: int = 2,
+) -> tuple[dict[str, Any], str]:
+    options_override = {"num_ctx": num_ctx}
+    last_err: Exception | None = None
+    for _ in range(max_validation_retries + 1):
+        parsed, used_model = _call_ollama_json_with_retry(
+            meeting_id,
+            "summarizer",
+            messages,
+            model_override=model_override,
+            validator=validator,
+            options_override=options_override,
+        )
+        try:
+            validator(parsed)
+            return parsed, used_model
+        except Exception as exc:
+            last_err = exc
+    raise InvalidSummarizerResponseError(
+        f"まとめ役の応答形式が不正なため確定できませんでした: {last_err}"
+    )
+
+
+def _format_digest_block(
+    label: str,
+    digest: dict[str, list[str]],
+) -> str:
+    def _join(items: list[str]) -> str:
+        return "\n".join(f"  - {x}" for x in items) if items else "  - なし"
+
+    return (
+        f"### {label}\n"
+        f"- 決定事項:\n{_join(digest.get('decisions', []))}\n"
+        f"- アクション・担当・期限:\n{_join(digest.get('action_items', []))}\n"
+        f"- 要点:\n{_join(digest.get('key_points', []))}"
+    )
+
+
+def _condense_digest_blocks_if_needed(
+    meeting_id: str,
+    digest_blocks: list[str],
+    *,
+    max_digest_chars: int,
+    model_override: str | None,
+    num_ctx: int,
+) -> tuple[list[str], str | None]:
+    """中間要約の結合結果が上限を超える場合に段階的に圧縮統合する。"""
+    current_blocks = list(digest_blocks)
+    last_model: str | None = None
+    round_num = 1
+
+    while len(current_blocks) > 1 and sum(len(b) for b in current_blocks) > max_digest_chars:
+        batches: list[list[str]] = []
+        cur_batch: list[str] = []
+        cur_len = 0
+        for block in current_blocks:
+            add_len = len(block) + (2 if cur_batch else 0)
+            if cur_batch and cur_len + add_len > max_digest_chars:
+                batches.append(cur_batch)
+                cur_batch = [block]
+                cur_len = len(block)
+            else:
+                cur_batch.append(block)
+                cur_len += add_len
+        if cur_batch:
+            batches.append(cur_batch)
+
+        if len(batches) == len(current_blocks):
+            break
+
+        next_blocks: list[str] = []
+        for idx, batch in enumerate(batches, start=1):
+            batch_system = (
+                "あなたは長時間会議の『まとめ統合補助』です。"
+                "複数の区間メモを統合し、決定事項・担当・期限・要点を1つも落とさずJSONで整理してください。\n"
+                "出力スキーマ:\n"
+                '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限）"],"key_points":["要点"]}'
+            )
+            batch_user = "\n\n".join(batch)
+            parsed, used_model = _invoke_summarizer_json(
+                meeting_id,
+                [
+                    {"role": "system", "content": batch_system},
+                    {"role": "user", "content": batch_user},
+                ],
+                model_override=model_override,
+                validator=_validate_chunk_summary_response,
+                num_ctx=num_ctx,
+            )
+            last_model = used_model
+            validated = _validate_chunk_summary_response(parsed)
+            next_blocks.append(_format_digest_block(f"統合ラウンド{round_num}-{idx}", validated))
+
+        current_blocks = next_blocks
+        round_num += 1
+
+    return current_blocks, last_model
+
+
 def run_summarizer(
     meeting_id: str,
     title: str,
@@ -1217,34 +1432,142 @@ def run_summarizer(
     if use_mock:
         closing, actions = _mock_summarizer(plain, facilitator_id=persona.id)
         used_model = "mock"
+        summary_meta: dict[str, Any] = {
+            "strategy": "mock",
+            "chunked": False,
+            "chunk_count": 1,
+            "input_chars": 0,
+            "max_input_chars": 0,
+            "utterance_count": len(utterances),
+            "notice": None,
+        }
     else:
+        limits = _resolve_summarizer_limits()
+        num_ctx = limits["num_ctx"]
+        max_input_chars = limits["max_input_chars"]
+        chunk_chars = limits["chunk_chars"]
+
         identity_prompt = personas.build_identity_prompt(persona.id)
         system_prompt = (
             f"{identity_prompt}\n"
             "あなたは会議の『まとめ役エージェント』として締めのコメントとネクストアクションを作成します。"
-            "spoken_closing は音声合成で読み上げるため、記号を使わず3文以内の自然な話し言葉にしてください。\n"
+            "spoken_closing は音声合成で読み上げるため、記号を使わず3文以内の自然な話し言葉にしてください。"
+            "会議の冒頭・中盤・終盤で合意された決定事項・担当・期限を漏らさず next_actions に含めてください。\n"
             "出力スキーマ:\n"
             '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当/対象】やること（期限目安）"]}'
         )
+        agenda_context = _format_agenda_context(agenda, agenda_state)
+        board_json = json.dumps(plain, ensure_ascii=False)
         user_prompt = (
-            f"【会議名】{title}\n【アジェンダ】\n{_format_agenda_context(agenda, agenda_state)}\n\n"
-            f"【最終ボード】\n{json.dumps(plain, ensure_ascii=False)}\n\n"
+            f"【会議名】{title}\n【アジェンダ】\n{agenda_context}\n\n"
+            f"【最終ボード】\n{board_json}\n\n"
             f"【発言ログ】\n{_format_utterances(utterances)}"
         )
-        parsed, used_model = _call_ollama_json_with_retry(
-            meeting_id,
-            "summarizer",
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            model_override=model_override,
-        )
-        closing = str(
-            parsed.get("spoken_closing", "本日の打ち合わせ内容を整理しました。議事録をご確認ください。")
-        ).strip()
-        raw_actions = parsed.get("next_actions", [])
-        actions = [str(a).strip() for a in raw_actions if str(a).strip()] if isinstance(raw_actions, list) else []
+        input_chars = len(system_prompt) + len(user_prompt)
+
+        if input_chars <= max_input_chars or not utterances:
+            parsed, used_model = _invoke_summarizer_json(
+                meeting_id,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                model_override=model_override,
+                validator=_validate_summarizer_response,
+                num_ctx=num_ctx,
+            )
+            closing, actions = _validate_summarizer_response(parsed)
+            summary_meta = {
+                "strategy": "single_pass",
+                "chunked": False,
+                "chunk_count": 1,
+                "input_chars": input_chars,
+                "max_input_chars": max_input_chars,
+                "utterance_count": len(utterances),
+                "notice": None,
+            }
+        else:
+            overhead = len(system_prompt) + len(title) + len(agenda_context) + len(board_json) + 256
+            effective_chunk_chars = min(chunk_chars, max(300, max_input_chars - overhead))
+            chunks = _split_utterances_into_chunks(utterances, effective_chunk_chars)
+            digest_blocks: list[str] = []
+            used_model = ""
+
+            for idx, chunk in enumerate(chunks, start=1):
+                seq_start = chunk[0].get("seq_no", idx)
+                seq_end = chunk[-1].get("seq_no", seq_start)
+                chunk_system = (
+                    "あなたは長時間会議の『まとめ抽出エージェント』です。"
+                    "割り当てられた発言区間から、決定事項・アクション（担当と期限）・重要論点を1件も漏らさずJSONで抽出してください。"
+                    "該当がない配列は空配列 [] にしてください。\n"
+                    "出力スキーマ:\n"
+                    '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限目安）"],"key_points":["要点"]}'
+                )
+                chunk_user = (
+                    f"【会議名】{title}\n"
+                    f"【対象区間】パート {idx}/{len(chunks)}（発言 {seq_start}〜{seq_end}）\n"
+                    f"【現在のボード参考】\n{board_json}\n\n"
+                    f"【区間発言ログ】\n{_format_utterances(chunk)}"
+                )
+                chunk_parsed, used_model = _invoke_summarizer_json(
+                    meeting_id,
+                    [
+                        {"role": "system", "content": chunk_system},
+                        {"role": "user", "content": chunk_user},
+                    ],
+                    model_override=model_override,
+                    validator=_validate_chunk_summary_response,
+                    num_ctx=num_ctx,
+                )
+                chunk_digest = _validate_chunk_summary_response(chunk_parsed)
+                digest_blocks.append(
+                    _format_digest_block(
+                        f"パート {idx}/{len(chunks)}（発言 {seq_start}〜{seq_end}）",
+                        chunk_digest,
+                    )
+                )
+
+            max_digest_chars = max(500, max_input_chars - overhead)
+            condensed_blocks, condensed_model = _condense_digest_blocks_if_needed(
+                meeting_id,
+                digest_blocks,
+                max_digest_chars=max_digest_chars,
+                model_override=model_override,
+                num_ctx=num_ctx,
+            )
+            if condensed_model:
+                used_model = condensed_model
+
+            reduce_user_prompt = (
+                f"【会議名】{title}\n【アジェンダ】\n{agenda_context}\n\n"
+                f"【最終ボード】\n{board_json}\n\n"
+                f"【分割抽出サマリー（全{len(chunks)}区間・冒頭〜終盤）】\n"
+                + "\n\n".join(condensed_blocks)
+            )
+            parsed, used_model = _invoke_summarizer_json(
+                meeting_id,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": reduce_user_prompt},
+                ],
+                model_override=model_override,
+                validator=_validate_summarizer_response,
+                num_ctx=num_ctx,
+            )
+            closing, actions = _validate_summarizer_response(parsed)
+            summary_meta = {
+                "strategy": "chunked",
+                "chunked": True,
+                "chunk_count": len(chunks),
+                "input_chars": input_chars,
+                "max_input_chars": max_input_chars,
+                "utterance_count": len(utterances),
+                "notice": (
+                    f"発言ログが長いため（{len(utterances)}件・約{input_chars}文字）、"
+                    f"{len(chunks)}分割で冒頭〜終盤の決定事項・担当・期限を抽出して統合しました。"
+                    "確定議事録の内容に漏れがないかご確認ください。"
+                ),
+            }
 
     md = build_markdown(title, agenda, plain, actions, utterances, agenda_state=agenda_state)
     return {
@@ -1252,6 +1575,7 @@ def run_summarizer(
         "next_actions": actions,
         "markdown_report": md,
         "model": used_model,
+        "summary_meta": summary_meta,
     }
 
 
