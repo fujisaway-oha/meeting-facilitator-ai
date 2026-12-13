@@ -28,6 +28,7 @@ import {
   resolveSelectedProjectId,
 } from "./lobby/lobbyFormState";
 import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
+import { resolveBoardItemSubmitError } from "./session/boardEditConflict";
 import { computeMeetingEditUiState } from "./session/meetingEditState";
 import {
   ContinuousListeningController,
@@ -673,6 +674,11 @@ function openBoardItemModal(item?: BoardItem): void {
   const catSelect = $<HTMLSelectElement>("manualCategory");
   const contentInput = $<HTMLInputElement>("manualContent");
   const submitBtn = $<HTMLButtonElement>("submitBoardItemBtn");
+  const conflictNotice = document.getElementById("addBoardConflictNotice");
+  if (conflictNotice) {
+    conflictNotice.textContent = "";
+    conflictNotice.hidden = true;
+  }
 
   if (item) {
     editingBoardItemId = item.id;
@@ -3467,13 +3473,38 @@ function bindEvents(): void {
       const wasEdit = Boolean(editingBoardItemId);
       editingBoardItemId = null;
       contentInput.value = "";
+      const conflictNotice = document.getElementById("addBoardConflictNotice");
+      if (conflictNotice) {
+        conflictNotice.textContent = "";
+        conflictNotice.hidden = true;
+      }
       addBoardDialog.close();
       currentBoard = res.board;
       renderBoard(currentBoard);
       showToast(wasEdit ? "ボード項目を更新しました。" : "ボード項目を追加しました。", "success");
     } catch (err) {
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId) || isAbortError(err)) return;
-      showToast((err as Error).message, "error");
+      const resolution = resolveBoardItemSubmitError(err, editingBoardItemId);
+      if (resolution.isBoardItemConflict) {
+        editingBoardItemId = resolution.nextEditingItemId;
+        if (resolution.dialogTitle) {
+          $<HTMLHeadingElement>("addBoardDialogTitle").textContent = resolution.dialogTitle;
+        }
+        if (resolution.submitButtonLabel) {
+          submitBtn.textContent = resolution.submitButtonLabel;
+        }
+        const conflictNotice = document.getElementById("addBoardConflictNotice");
+        if (conflictNotice && resolution.conflictNotice) {
+          conflictNotice.textContent = resolution.conflictNotice;
+          conflictNotice.hidden = false;
+        }
+        if (resolution.refreshedBoard) {
+          currentBoard = resolution.refreshedBoard;
+          renderBoard(currentBoard);
+        }
+        contentInput.focus();
+      }
+      showToast(resolution.toastMessage, "error");
     } finally {
       submitBtn.disabled = isCurrentMeetingLocked();
     }

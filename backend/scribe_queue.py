@@ -193,6 +193,58 @@ class MeetingScribeCoordinator:
         if flush_evt is not None:
             flush_evt.set()
 
+    def _sync_scribe_board_with_rebase(
+        self,
+        *,
+        meeting_id: str,
+        base_board: dict[str, Any],
+        base_version: int,
+        proposed_board: dict[str, list[str]],
+        max_retries: int = 5,
+    ) -> dict[str, list[dict[str, Any]]] | None:
+        """推論中に手動編集が挟まった場合、最新ボードへ差分を再適用して同期する（#40）。"""
+        target_board = proposed_board
+        expected_version = base_version
+
+        for _ in range(max_retries):
+            try:
+                latest = db.get_meeting_detail(meeting_id)
+            except KeyError:
+                return None
+            if latest["meeting"].get("status") == "completed":
+                return None
+
+            current_version = int(latest["meeting"].get("board_version", 0))
+            if current_version != expected_version:
+                target_board = db.rebase_scribe_board(
+                    base_board,
+                    proposed_board,
+                    latest["board"],
+                )
+                expected_version = current_version
+
+            try:
+                return db.sync_board_from_scribe(
+                    meeting_id,
+                    target_board,
+                    expected_version=expected_version,
+                )
+            except db.BoardVersionConflictError:
+                continue
+
+        try:
+            latest = db.get_meeting_detail(meeting_id)
+        except KeyError:
+            return None
+        if latest["meeting"].get("status") == "completed":
+            return None
+        rebased = db.rebase_scribe_board(base_board, proposed_board, latest["board"])
+        return db.sync_board_from_scribe(
+            meeting_id,
+            rebased,
+            expected_version=int(latest["meeting"].get("board_version", 0)),
+        )
+
     async def _execute_sync_scribe(
         self,
         *,
@@ -219,6 +271,8 @@ class MeetingScribeCoordinator:
                 )
                 return detail["board"]
 
+            base_board = detail["board"]
+            base_version = int(detail["meeting"].get("board_version", 0))
             scoped_utterances = _filter_utterances_upto(detail["utterances"], utterance)
             try:
                 new_plain_board = await asyncio.to_thread(
@@ -226,7 +280,7 @@ class MeetingScribeCoordinator:
                     meeting_id,
                     detail["meeting"]["agenda"],
                     scoped_utterances,
-                    detail["board"],
+                    base_board,
                     model,
                     use_mock,
                     detail["agenda_state"],
@@ -252,22 +306,27 @@ class MeetingScribeCoordinator:
                         self._last_errors[meeting_id] = str(exc)
                 raise
 
-            try:
-                latest = db.get_meeting_detail(meeting_id)
-            except KeyError:
-                logger.info(
-                    "Skipping delayed sync scribe board update because meeting was deleted (meeting_id=%s)",
-                    meeting_id,
-                )
-                return {c: [] for c in db.CATEGORIES}
-            if latest["meeting"].get("status") == "completed":
-                logger.info(
-                    "Skipping delayed sync scribe board update because meeting is completed (meeting_id=%s)",
-                    meeting_id,
-                )
-                return latest["board"]
+            updated_board = self._sync_scribe_board_with_rebase(
+                meeting_id=meeting_id,
+                base_board=base_board,
+                base_version=base_version,
+                proposed_board=new_plain_board,
+            )
+            if updated_board is None:
+                try:
+                    latest = db.get_meeting_detail(meeting_id)
+                    logger.info(
+                        "Skipping delayed sync scribe board update because meeting is completed (meeting_id=%s)",
+                        meeting_id,
+                    )
+                    return latest["board"]
+                except KeyError:
+                    logger.info(
+                        "Skipping delayed sync scribe board update because meeting was deleted (meeting_id=%s)",
+                        meeting_id,
+                    )
+                    return {c: [] for c in db.CATEGORIES}
 
-            updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
             if broadcast_board:
                 await self._broadcast(meeting_id, "board.updated", {"board": updated_board})
             return updated_board
@@ -367,31 +426,34 @@ class MeetingScribeCoordinator:
             if detail["meeting"].get("status") == "completed":
                 return False
 
+            base_board = detail["board"]
+            base_version = int(detail["meeting"].get("board_version", 0))
             scoped_utterances = _filter_utterances_upto(detail["utterances"], item.utterance)
             new_plain_board = await asyncio.to_thread(
                 agents.run_scribe,
                 meeting_id,
                 detail["meeting"]["agenda"],
                 scoped_utterances,
-                detail["board"],
+                base_board,
                 item.model,
                 item.use_mock,
                 detail["agenda_state"],
                 item.utterance,
             )
 
-            try:
-                latest = db.get_meeting_detail(meeting_id)
-            except KeyError:
-                return False
-            if latest["meeting"].get("status") == "completed":
+            updated_board = self._sync_scribe_board_with_rebase(
+                meeting_id=meeting_id,
+                base_board=base_board,
+                base_version=base_version,
+                proposed_board=new_plain_board,
+            )
+            if updated_board is None:
                 logger.info(
-                    "Skipping delayed scribe board update because meeting is completed (meeting_id=%s)",
+                    "Skipping delayed scribe board update because meeting is completed or deleted (meeting_id=%s)",
                     meeting_id,
                 )
                 return False
 
-            updated_board = db.sync_board_from_scribe(meeting_id, new_plain_board)
             await self._broadcast(meeting_id, "board.updated", {"board": updated_board})
             return True
 

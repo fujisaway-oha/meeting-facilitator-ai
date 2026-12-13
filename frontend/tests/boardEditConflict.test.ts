@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ApiError, type BoardMap } from "../src/api/client.ts";
+import { resolveBoardItemSubmitError } from "../src/session/boardEditConflict.ts";
+
+function sampleBoard(): BoardMap {
+  return {
+    decisions: [
+      {
+        id: "dec-1",
+        category: "decisions",
+        content: "リリース日は6月30日",
+        is_locked: false,
+        carried_over: false,
+      },
+    ],
+    requests: [],
+    waiting_materials: [],
+    undecided: [],
+  };
+}
+
+test("resolveBoardItemSubmitError switches deleted item edit to re-save mode and preserves latest board", () => {
+  const latestBoard = sampleBoard();
+  const err = new ApiError(
+    "編集対象の議事項目はすでに削除または更新されたため保存できませんでした。",
+    409,
+    "board_item_conflict",
+    { detail: "conflict", error_code: "board_item_conflict", board: latestBoard },
+  );
+
+  const res = resolveBoardItemSubmitError(err, "deleted-item-id");
+  assert.equal(res.isBoardItemConflict, true);
+  assert.equal(res.nextEditingItemId, null);
+  assert.equal(res.dialogTitle, "議事ボード項目の再保存");
+  assert.equal(res.submitButtonLabel, "新規項目として追加");
+  assert.ok(res.conflictNotice?.includes("入力内容は保持されています"));
+  assert.deepEqual(res.refreshedBoard, latestBoard);
+  assert.equal(
+    res.toastMessage,
+    "編集対象の議事項目はすでに削除または更新されたため保存できませんでした。",
+  );
+});
+
+test("resolveBoardItemSubmitError keeps editing state on non-item-conflict errors", () => {
+  const summarizingErr = new ApiError(
+    "現在、議事録を確定中です。",
+    409,
+    undefined,
+    { detail: "現在、議事録を確定中です。" },
+  );
+  const res1 = resolveBoardItemSubmitError(summarizingErr, "item-123");
+  assert.equal(res1.isBoardItemConflict, false);
+  assert.equal(res1.nextEditingItemId, "item-123");
+  assert.equal(res1.conflictNotice, null);
+  assert.equal(res1.refreshedBoard, null);
+
+  const networkErr = new Error("Network failure");
+  const res2 = resolveBoardItemSubmitError(networkErr, "item-123");
+  assert.equal(res2.isBoardItemConflict, false);
+  assert.equal(res2.nextEditingItemId, "item-123");
+  assert.equal(res2.toastMessage, "Network failure");
+
+  const conflictWithoutEditingId = new ApiError("conflict", 409, "board_item_conflict", {
+    board: sampleBoard(),
+  });
+  const res3 = resolveBoardItemSubmitError(conflictWithoutEditingId, null);
+  assert.equal(res3.isBoardItemConflict, false);
+  assert.equal(res3.nextEditingItemId, null);
+});
