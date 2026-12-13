@@ -58,6 +58,7 @@ scribe_coordinator = scribe_queue.MeetingScribeCoordinator(
     broadcast_fn=ws_manager.broadcast,
     debounce_seconds=1.2,
 )
+_pending_summary_drafts: dict[str, dict[str, Any]] = {}
 
 
 @app.on_event("startup")
@@ -207,6 +208,7 @@ class SummarizeRequest(BaseModel):
     use_mock: bool = False
     facilitator_id: str | None = None
     speaker_id: int | None = None
+    force_complete: bool = False
 
 
 class GreetRequest(BaseModel):
@@ -372,6 +374,7 @@ def api_delete_meeting(meeting_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     scribe_coordinator.discard_meeting(meeting_id)
+    _pending_summary_drafts.pop(meeting_id, None)
     return {"deleted": True, "meeting_id": meeting_id}
 
 
@@ -529,6 +532,47 @@ async def _run_agenda_speech(
     return speak_payload
 
 
+def _meeting_summary_fingerprint(detail: dict[str, Any]) -> tuple[int, int, str]:
+    board_ver = int(detail["meeting"].get("board_version", 0))
+    utterances = detail.get("utterances", [])
+    last_uid = str(utterances[-1].get("id", "")) if utterances else ""
+    return (board_ver, len(utterances), last_uid)
+
+
+async def _build_summarizer_hold_json_response(
+    meeting_id: str,
+    exc: agents.SummarizerOmissionSuspectedError | agents.SummarizerInputLimitExceededError,
+) -> JSONResponse:
+    if not scribe_coordinator.is_summarizing(meeting_id):
+        await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
+    if isinstance(exc, agents.SummarizerOmissionSuspectedError):
+        draft = exc.draft_result
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(exc),
+                "error_code": "summarizer_omission_suspected",
+                "suspected_omissions": exc.suspected_omissions,
+                "draft_summary": {
+                    "spoken_closing": draft.get("spoken_closing", ""),
+                    "next_actions": draft.get("next_actions", []),
+                    "markdown_report": draft.get("markdown_report", ""),
+                    "model": draft.get("model", ""),
+                    "summary_meta": draft.get("summary_meta"),
+                },
+            },
+        )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "error_code": "summarizer_input_limit_exceeded",
+            "input_chars": exc.input_chars,
+            "max_input_chars": exc.max_input_chars,
+        },
+    )
+
+
 async def _execute_summarize_flow(
     meeting_id: str,
     detail: dict[str, Any],
@@ -538,6 +582,7 @@ async def _execute_summarize_flow(
     utterance: dict[str, Any] | None = None,
     facilitator_id: str | None = None,
     speaker_id: int | None = None,
+    force_complete: bool = False,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
@@ -550,20 +595,55 @@ async def _execute_summarize_flow(
                 if detail["meeting"].get("status") == "completed":
                     raise HTTPException(status_code=400, detail="この会議はすでに終了しています。")
                 preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
+                fingerprint = _meeting_summary_fingerprint(detail)
 
-                async with scribe_coordinator.foreground_priority():
-                    sum_res = await asyncio.to_thread(
-                        agents.run_summarizer,
-                        meeting_id,
+                cached_entry = _pending_summary_drafts.get(meeting_id) if force_complete else None
+                if cached_entry and cached_entry.get("fingerprint") == fingerprint:
+                    cached_draft = dict(cached_entry["draft"])
+                    plain_board = {
+                        cat: [str(it.get("content", "")).strip() for it in detail["board"].get(cat, [])]
+                        for cat in db.CATEGORIES
+                    }
+                    cached_meta = dict(cached_draft.get("summary_meta") or {})
+                    suspected = list(cached_meta.get("suspected_omissions") or [])
+                    if suspected and "利用者確認の上" not in str(cached_meta.get("notice") or ""):
+                        base_notice = str(cached_meta.get("notice") or "").strip()
+                        suffix = f"（利用者確認の上、未照合アクション候補 {len(suspected)} 件を含む状態で確定しました）"
+                        cached_meta["notice"] = f"{base_notice}{suffix}" if base_notice else suffix
+                    cached_draft["summary_meta"] = cached_meta
+                    cached_draft["markdown_report"] = agents.build_markdown(
                         detail["meeting"]["title"],
                         detail["meeting"]["agenda"],
+                        plain_board,
+                        list(cached_draft.get("next_actions") or []),
                         detail["utterances"],
-                        detail["board"],
-                        model,
-                        use_mock,
-                        preview_agenda_state,
-                        persona.id,
+                        agenda_state=preview_agenda_state,
                     )
+                    sum_res = cached_draft
+                else:
+                    try:
+                        async with scribe_coordinator.foreground_priority():
+                            sum_res = await asyncio.to_thread(
+                                agents.run_summarizer,
+                                meeting_id,
+                                detail["meeting"]["title"],
+                                detail["meeting"]["agenda"],
+                                detail["utterances"],
+                                detail["board"],
+                                model,
+                                use_mock,
+                                preview_agenda_state,
+                                persona.id,
+                                force_complete,
+                            )
+                    except agents.SummarizerOmissionSuspectedError as exc:
+                        _pending_summary_drafts[meeting_id] = {
+                            "fingerprint": fingerprint,
+                            "draft": exc.draft_result,
+                        }
+                        raise
+
+                _pending_summary_drafts.pop(meeting_id, None)
                 final_agenda_state = db.complete_meeting_summary(
                     meeting_id,
                     sum_res["markdown_report"],
@@ -1042,6 +1122,11 @@ async def api_voice_chat(
         }
         await ws_manager.broadcast(meeting_id, "facilitator.speak", payload)
         return payload
+    except (
+        agents.SummarizerOmissionSuspectedError,
+        agents.SummarizerInputLimitExceededError,
+    ) as exc:
+        return await _build_summarizer_hold_json_response(meeting_id, exc)
     except scribe_queue.MeetingSummarizingError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except scribe_queue.ScribeNotReadyError as exc:
@@ -1402,7 +1487,7 @@ async def api_facilitate(meeting_id: str, body: FacilitateRequest) -> dict[str, 
 
 
 @app.post("/api/meetings/{meeting_id}/summarize", dependencies=[Depends(auth.require_auth)])
-async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, Any]:
+async def api_summarize(meeting_id: str, body: SummarizeRequest) -> Any:
     detail = _ensure_meeting_active(meeting_id)
     await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "thinking"})
     try:
@@ -1413,7 +1498,13 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> dict[str, An
             use_mock=body.use_mock,
             facilitator_id=body.facilitator_id,
             speaker_id=body.speaker_id,
+            force_complete=body.force_complete,
         )
+    except (
+        agents.SummarizerOmissionSuspectedError,
+        agents.SummarizerInputLimitExceededError,
+    ) as exc:
+        return await _build_summarizer_hold_json_response(meeting_id, exc)
     except scribe_queue.MeetingSummarizingError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except scribe_queue.ScribeNotReadyError as exc:

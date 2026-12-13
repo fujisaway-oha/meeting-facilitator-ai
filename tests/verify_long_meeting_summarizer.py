@@ -11,9 +11,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend import agents, config, db
 
+SINGLE_PASS_UTTERANCES = 90
+CHUNKED_UTTERANCES = 160
 
-def build_synthetic_long_meeting(total_utterances: int = 120) -> dict[str, Any]:
-    """15〜30分規模の架空長時間会議データを生成する（冒頭・中盤・終盤に決定事項/担当/期限を配置）。"""
+
+def build_synthetic_long_meeting(total_utterances: int = CHUNKED_UTTERANCES) -> dict[str, Any]:
+    """15〜30分規模の架空長時間会議データを生成する（冒頭・中盤・終盤に決定事項/担当/作業/期限を配置）。"""
     count = max(12, int(total_utterances))
     mid_seq = count // 2
     end_seq = count - 1
@@ -58,9 +61,27 @@ def build_synthetic_long_meeting(total_utterances: int = 120) -> dict[str, Any]:
 
     board = {
         "decisions": [
-            {"id": "d-1", "category": "decisions", "content": "新ポータル名称は「ミドリポータル」に決定（担当: 佐藤 / 期限: 6月10日）", "is_locked": True, "carried_over": False},
-            {"id": "d-2", "category": "decisions", "content": "お問い合わせフォームはメール通知＋管理画面一覧で決定（担当: 鈴木 / 期限: 6月18日）", "is_locked": True, "carried_over": False},
-            {"id": "d-3", "category": "decisions", "content": "本番リハーサル・負荷テスト実施を決定（担当: 高橋 / 期限: 6月25日）", "is_locked": True, "carried_over": False},
+            {
+                "id": "d-1",
+                "category": "decisions",
+                "content": "新ポータル名称は「ミドリポータル」に決定（担当: 佐藤 / 期限: 6月10日）",
+                "is_locked": True,
+                "carried_over": False,
+            },
+            {
+                "id": "d-2",
+                "category": "decisions",
+                "content": "お問い合わせフォームはメール通知＋管理画面一覧で決定（担当: 鈴木 / 期限: 6月18日）",
+                "is_locked": True,
+                "carried_over": False,
+            },
+            {
+                "id": "d-3",
+                "category": "decisions",
+                "content": "本番リハーサル・負荷テスト実施を決定（担当: 高橋 / 期限: 6月25日）",
+                "is_locked": True,
+                "carried_over": False,
+            },
         ],
         "requests": [],
         "waiting_materials": [],
@@ -68,9 +89,30 @@ def build_synthetic_long_meeting(total_utterances: int = 120) -> dict[str, Any]:
     }
 
     expected_markers = [
-        {"segment": "冒頭", "decision": "ミドリポータル", "owner": "佐藤", "deadline": "6月10日"},
-        {"segment": "中盤", "decision": "お問い合わせフォーム", "owner": "鈴木", "deadline": "6月18日"},
-        {"segment": "終盤", "decision": "本番リハーサル", "owner": "高橋", "deadline": "6月25日"},
+        {
+            "segment": "冒頭",
+            "decision": "ミドリポータル",
+            "decision_aliases": ("ミドリポータル",),
+            "owner": "佐藤",
+            "task_keywords": ("仕様書", "トップ画面"),
+            "deadline": "6月10日",
+        },
+        {
+            "segment": "中盤",
+            "decision": "お問い合わせフォーム",
+            "decision_aliases": ("お問い合わせフォーム", "メール通知", "管理画面一覧"),
+            "owner": "鈴木",
+            "task_keywords": ("ワイヤーフレーム", "お問い合わせフォーム", "フォーム"),
+            "deadline": "6月18日",
+        },
+        {
+            "segment": "終盤",
+            "decision": "本番リハーサル",
+            "decision_aliases": ("本番リハーサル", "負荷テスト"),
+            "owner": "高橋",
+            "task_keywords": ("検証環境", "本番リハーサル", "リハーサル", "負荷テスト"),
+            "deadline": "6月25日",
+        },
     ]
 
     return {
@@ -82,13 +124,91 @@ def build_synthetic_long_meeting(total_utterances: int = 120) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    health = agents.check_ollama()
-    if not health.get("connected"):
-        print(f"[SKIP] Ollama未接続のため実機検証をスキップしました: {health.get('reason')}")
-        return 2
+def _deadline_matches_action(deadline: str, action_text: str) -> bool:
+    if deadline in action_text:
+        return True
+    normalized = agents._normalize_action_date_tokens(action_text)
+    return deadline in normalized
 
-    scenario = build_synthetic_long_meeting()
+
+def evaluate_summarizer_output(
+    res: dict[str, Any],
+    expected_markers: list[dict[str, Any]],
+    *,
+    expect_chunked: bool,
+) -> list[str]:
+    """元の発言ログ・ボードを含む markdown_report を採点対象から外し、生成結果のみを厳格検証する（#55）。"""
+    errors: list[str] = []
+    meta = res.get("summary_meta")
+    if not isinstance(meta, dict):
+        errors.append("summary_meta が存在しません。")
+        meta = {}
+
+    actual_chunked = bool(meta.get("chunked"))
+    actual_chunk_count = int(meta.get("chunk_count") or 0)
+    if expect_chunked:
+        if not actual_chunked or actual_chunk_count < 2:
+            errors.append(
+                f"分割試験で summary_meta.chunked=True かつ chunk_count>=2 が必要ですが、"
+                f"chunked={actual_chunked}, chunk_count={actual_chunk_count} でした。"
+            )
+    else:
+        if actual_chunked or actual_chunk_count != 1:
+            errors.append(
+                f"一括試験で summary_meta.chunked=False かつ chunk_count=1 が必要ですが、"
+                f"chunked={actual_chunked}, chunk_count={actual_chunk_count} でした。"
+            )
+
+    if expect_chunked:
+        raw_digests = meta.get("chunk_digests")
+        chunk_decisions: list[str] = []
+        if isinstance(raw_digests, list):
+            for entry in raw_digests:
+                if isinstance(entry, dict):
+                    for dec in entry.get("decisions", []):
+                        if isinstance(dec, str) and dec.strip():
+                            chunk_decisions.append(dec.strip())
+        for marker in expected_markers:
+            aliases = tuple(marker.get("decision_aliases") or (marker["decision"],))
+            if not any(
+                any(alias in dec for alias in aliases)
+                for dec in chunk_decisions
+            ):
+                errors.append(
+                    f"{marker['segment']}:区間要約の決定事項欠落({marker['decision']})"
+                )
+
+    raw_actions = res.get("next_actions")
+    if not isinstance(raw_actions, list) or not raw_actions:
+        errors.append("next_actions が空または配列ではありません。")
+        return errors
+
+    action_lines = [str(a).strip() for a in raw_actions if isinstance(a, str) and str(a).strip()]
+    for marker in expected_markers:
+        owner = str(marker["owner"])
+        deadline = str(marker["deadline"])
+        task_keywords = tuple(marker.get("task_keywords") or (marker["decision"],))
+
+        matched_line = any(
+            (owner in line)
+            and _deadline_matches_action(deadline, line)
+            and any(kw in line for kw in task_keywords)
+            for line in action_lines
+        )
+        if not matched_line:
+            errors.append(
+                f"{marker['segment']}:最終アクション不一致(担当={owner}, 作業={task_keywords[0]}, 期限={deadline})"
+            )
+
+    return errors
+
+
+def run_verification_scenario(
+    *,
+    total_utterances: int,
+    expect_chunked: bool,
+) -> tuple[bool, list[str], dict[str, Any] | None]:
+    scenario = build_synthetic_long_meeting(total_utterances=total_utterances)
     with tempfile.TemporaryDirectory() as tmpdir:
         orig_data_dir = config.DATA_DIR
         config.DATA_DIR = Path(tmpdir)
@@ -103,30 +223,60 @@ def main() -> int:
                 carry_over=False,
             )
             meeting_id = created["meeting"]["id"]
-            res = agents.run_summarizer(
-                meeting_id=meeting_id,
-                title=scenario["title"],
-                agenda=scenario["agenda"],
-                utterances=scenario["utterances"],
-                current_board=scenario["board"],
-                use_mock=False,
-            )
+            try:
+                res = agents.run_summarizer(
+                    meeting_id=meeting_id,
+                    title=scenario["title"],
+                    agenda=scenario["agenda"],
+                    utterances=scenario["utterances"],
+                    current_board=scenario["board"],
+                    use_mock=False,
+                )
+            except (
+                agents.SummarizerOmissionSuspectedError,
+                agents.SummarizerInputLimitExceededError,
+                agents.InvalidSummarizerResponseError,
+            ) as exc:
+                draft = getattr(exc, "draft_result", None)
+                return False, [str(exc)], draft
         finally:
             config.DATA_DIR = orig_data_dir
 
-    print("summary_meta:", res.get("summary_meta"))
-    combined_actions = "\n".join(res["next_actions"])
-    missing: list[str] = []
-    for marker in scenario["expected_markers"]:
-        for key in ("owner", "deadline"):
-            token = marker[key]
-            if token not in combined_actions and token not in res["markdown_report"]:
-                missing.append(f"{marker['segment']}:{token}")
+    errors = evaluate_summarizer_output(
+        res,
+        scenario["expected_markers"],
+        expect_chunked=expect_chunked,
+    )
+    return (len(errors) == 0), errors, res
 
-    if missing:
-        print(f"[FAIL] 欠落項目あり: {missing}")
+
+def main() -> int:
+    health = agents.check_ollama()
+    if not health.get("connected"):
+        print(f"[SKIP] Ollama未接続のため実機検証をスキップしました: {health.get('reason')}")
+        return 2
+
+    cases = [
+        ("一括要約ケース", SINGLE_PASS_UTTERANCES, False),
+        ("分割統合ケース", CHUNKED_UTTERANCES, True),
+    ]
+    all_ok = True
+    for label, utt_count, expect_chunked in cases:
+        ok, errors, res = run_verification_scenario(
+            total_utterances=utt_count,
+            expect_chunked=expect_chunked,
+        )
+        meta = (res or {}).get("summary_meta") if isinstance(res, dict) else None
+        print(f"[{label}] utterances={utt_count} summary_meta={meta}")
+        if not ok:
+            print(f"[FAIL] {label} で不備を検出しました: {errors}")
+            all_ok = False
+        else:
+            print(f"[OK] {label}: 決定事項および担当・作業・期限の組み合わせを確認しました。")
+
+    if not all_ok:
         return 1
-    print("[OK] 冒頭・中盤・終盤の決定事項・担当・期限の網羅性を確認しました。")
+    print("[OK] 一括・分割の両ケースで冒頭・中盤・終盤の網羅性を確認しました。")
     return 0
 
 

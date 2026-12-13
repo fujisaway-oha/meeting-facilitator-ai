@@ -13,6 +13,30 @@ class InvalidSummarizerResponseError(RuntimeError):
     """まとめ役LLMの応答が必須項目（spoken_closing / next_actions）を満たさない場合のエラー（#42）。"""
 
 
+class SummarizerInputLimitExceededError(RuntimeError):
+    """分割・圧縮後もまとめ役LLMへの入力文字数が設定上限を超過し、確定を保留すべき場合のエラー（#47）。"""
+
+    def __init__(self, message: str, *, input_chars: int, max_input_chars: int) -> None:
+        super().__init__(message)
+        self.input_chars = input_chars
+        self.max_input_chars = max_input_chars
+
+
+class SummarizerOmissionSuspectedError(RuntimeError):
+    """区間要約で検出した担当・作業・期限が最終統合結果から欠落している疑いがある場合のエラー（#47）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        suspected_omissions: list[dict[str, str]],
+        draft_result: dict[str, Any],
+    ) -> None:
+        super().__init__(message)
+        self.suspected_omissions = suspected_omissions
+        self.draft_result = draft_result
+
+
 class ScribeBoardResult(dict):
     """書記の出力4分類dictに、推論時DB項目ID付きの適用差分情報を付帯するコンテナ（#40）。"""
 
@@ -1365,19 +1389,112 @@ def _resolve_summarizer_limits() -> dict[str, int]:
     }
 
 
+_GENERIC_ACTION_OWNERS: frozenset[str] = frozenset(
+    {"参加者", "全員", "全体", "担当", "担当者", "対象", "未定", "未決", "なし", "特になし", "各自"}
+)
+_GENERIC_ACTION_TASK_WORDS: frozenset[str] = frozenset(
+    {
+        "担当",
+        "担当者",
+        "期限",
+        "目安",
+        "対応",
+        "実施",
+        "提出",
+        "共有",
+        "確認",
+        "作成",
+        "構築",
+        "報告",
+        "予定",
+        "完了",
+        "作業",
+        "連絡",
+        "調整",
+        "準備",
+        "検討",
+        "送付",
+        "進行",
+    }
+)
+
+
+def _split_long_text(text: str, max_chars: int) -> list[str]:
+    """単一の長大テキストを文・改行・句読点または文字数境界で max_chars 以内に安全分割する（#47）。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    limit = max(20, int(max_chars))
+    if len(cleaned) <= limit:
+        return [cleaned]
+
+    pieces: list[str] = []
+    remaining = cleaned
+    delimiters = ("\n", "。", "！", "？", "、", "；", ";", "／", "/", "　", " ")
+    while remaining:
+        if len(remaining) <= limit:
+            pieces.append(remaining)
+            break
+        window = remaining[:limit]
+        min_break = limit // 2
+        split_at = -1
+        for delim in delimiters:
+            pos = window.rfind(delim)
+            if pos >= min_break:
+                split_at = max(split_at, pos + len(delim))
+        if split_at <= 0:
+            split_at = limit
+        piece = remaining[:split_at].strip()
+        if piece:
+            pieces.append(piece)
+        remaining = remaining[split_at:].strip()
+    return pieces
+
+
 def _split_utterances_into_chunks(
     utterances: list[dict[str, Any]],
     max_chunk_chars: int,
 ) -> list[list[dict[str, Any]]]:
-    """発言ログを時系列順のまま文字数上限以内のチャンクへ分割する（#47）。"""
+    """発言ログを時系列順のまま文字数上限以内のチャンクへ分割する（単一長大発言も再分割、#47）。"""
     if not utterances:
         return []
-    limit = max(200, int(max_chunk_chars))
+    limit = max(80, int(max_chunk_chars))
+
+    normalized_utterances: list[dict[str, Any]] = []
+    for u in utterances:
+        line = _format_utterances([u])
+        if len(line) <= limit:
+            normalized_utterances.append(u)
+            continue
+        seq = u.get("seq_no", "")
+        base_speaker = str(u.get("speaker", "参加者")).strip() or "参加者"
+        raw_text = str(u.get("text", "")).strip()
+        prefix_budget = len(f"[{seq}] {base_speaker}(分割99/99): ") + 4
+        piece_limit = max(20, limit - prefix_budget)
+        pieces = _split_long_text(raw_text, piece_limit)
+        total_pieces = len(pieces)
+        for p_idx, piece in enumerate(pieces, start=1):
+            sub_u = dict(u)
+            if total_pieces > 1:
+                sub_u["speaker"] = f"{base_speaker}(分割{p_idx}/{total_pieces})"
+            sub_u["text"] = piece
+            # 万一プレフィックスが長く limit を超える場合はテキスト側を切り詰めて分割し直す
+            sub_line = _format_utterances([sub_u])
+            if len(sub_line) > limit:
+                overflow = len(sub_line) - limit
+                tight_limit = max(10, len(piece) - overflow - 2)
+                for sub_piece in _split_long_text(piece, tight_limit):
+                    tight_u = dict(sub_u)
+                    tight_u["text"] = sub_piece
+                    normalized_utterances.append(tight_u)
+            else:
+                normalized_utterances.append(sub_u)
+
     chunks: list[list[dict[str, Any]]] = []
     current_chunk: list[dict[str, Any]] = []
     current_chars = 0
 
-    for u in utterances:
+    for u in normalized_utterances:
         line = _format_utterances([u])
         line_len = len(line) + (1 if current_chunk else 0)
         if current_chunk and current_chars + line_len > limit:
@@ -1393,6 +1510,54 @@ def _split_utterances_into_chunks(
     return chunks
 
 
+def _split_board_into_chunks(
+    plain_board: dict[str, list[str]],
+    max_chunk_chars: int,
+) -> list[str]:
+    """長大な議事ボード項目を文字数上限以内のテキストチャンクへ分割する（#47）。"""
+    limit = max(80, int(max_chunk_chars))
+    cat_labels = {
+        "decisions": "決定事項",
+        "requests": "クライアント要望",
+        "waiting_materials": "素材待ち",
+        "undecided": "未決定事項",
+    }
+    lines: list[str] = []
+    for cat in db.CATEGORIES:
+        label = cat_labels.get(cat, cat)
+        for item in plain_board.get(cat, []):
+            cleaned = str(item).strip()
+            if not cleaned:
+                continue
+            entry = f"- [{label}] {cleaned}"
+            if len(entry) <= limit:
+                lines.append(entry)
+            else:
+                prefix_budget = len(f"- [{label}](分割99/99) ") + 4
+                piece_limit = max(20, limit - prefix_budget)
+                pieces = _split_long_text(cleaned, piece_limit)
+                total = len(pieces)
+                for p_idx, piece in enumerate(pieces, start=1):
+                    suffix = f"(分割{p_idx}/{total})" if total > 1 else ""
+                    lines.append(f"- [{label}]{suffix} {piece}"[:limit])
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in lines:
+        add_len = len(line) + (1 if cur else 0)
+        if cur and cur_len + add_len > limit:
+            chunks.append("\n".join(cur))
+            cur = [line]
+            cur_len = len(line)
+        else:
+            cur.append(line)
+            cur_len += add_len
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+
 def _invoke_summarizer_json(
     meeting_id: str,
     messages: list[dict[str, str]],
@@ -1400,8 +1565,19 @@ def _invoke_summarizer_json(
     model_override: str | None,
     validator: Callable[[Any], Any],
     num_ctx: int,
+    max_input_chars: int | None = None,
     max_validation_retries: int = 2,
 ) -> tuple[dict[str, Any], str]:
+    if max_input_chars is not None:
+        total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        if total_chars > max_input_chars:
+            raise SummarizerInputLimitExceededError(
+                f"まとめ役への送信文字数（{total_chars}文字）が設定上限（{max_input_chars}文字）を超えるため、"
+                "欠落防止のため議事録の確定を保留しました。",
+                input_chars=total_chars,
+                max_input_chars=max_input_chars,
+            )
+
     options_override = {"num_ctx": num_ctx}
     last_err: Exception | None = None
     for _ in range(max_validation_retries + 1):
@@ -1438,26 +1614,106 @@ def _format_digest_block(
     )
 
 
+def _split_oversized_digest_block(block: str, max_block_chars: int) -> list[str]:
+    """単一の中間要約ブロックが上限を超える場合にヘッダを維持してサブブロックへ分割する（#47）。"""
+    limit = max(100, int(max_block_chars))
+    if len(block) <= limit:
+        return [block]
+
+    raw_lines = block.splitlines()
+    header = raw_lines[0] if raw_lines and raw_lines[0].startswith("### ") else "### 区間要約"
+    body_lines = raw_lines[1:] if raw_lines and raw_lines[0].startswith("### ") else raw_lines
+
+    header_budget = min(limit // 2, len(header) + 18)
+    body_limit = max(40, limit - header_budget)
+
+    expanded_lines: list[str] = []
+    for line in body_lines:
+        if len(line) <= body_limit:
+            expanded_lines.append(line)
+        else:
+            for piece in _split_long_text(line, body_limit - 4):
+                expanded_lines.append(f"  - {piece}" if not piece.startswith("-") else piece)
+
+    raw_chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in expanded_lines:
+        add_len = len(line) + (1 if cur else 0)
+        if cur and cur_len + add_len > body_limit:
+            raw_chunks.append(cur)
+            cur = [line]
+            cur_len = len(line)
+        else:
+            cur.append(line)
+            cur_len += add_len
+    if cur:
+        raw_chunks.append(cur)
+
+    total = len(raw_chunks)
+    out: list[str] = []
+    for idx, lines_part in enumerate(raw_chunks, start=1):
+        part_header = f"{header}（分割{idx}/{total}）" if total > 1 else header
+        combined = f"{part_header}\n" + "\n".join(lines_part)
+        out.append(combined[:limit])
+    return out
+
+
 def _condense_digest_blocks_if_needed(
     meeting_id: str,
     digest_blocks: list[str],
     *,
     max_digest_chars: int,
+    max_input_chars: int,
     model_override: str | None,
     num_ctx: int,
+    max_rounds: int = 4,
 ) -> tuple[list[str], str | None]:
-    """中間要約の結合結果が上限を超える場合に段階的に圧縮統合する。"""
+    """中間要約の結合結果が上限を超える場合に段階的に分割・圧縮統合する（収まらない場合は確定保留、#47）。"""
+    batch_system = (
+        "あなたは長時間会議の『まとめ統合補助』です。"
+        "複数の区間メモを統合し、決定事項・担当・期限・要点を1つも落とさずJSONで整理してください。\n"
+        "出力スキーマ:\n"
+        '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限）"],"key_points":["要点"]}'
+    )
+    batch_header_reserve = 48
+    max_batch_body_chars = max_input_chars - len(batch_system) - batch_header_reserve
+    if max_batch_body_chars < 140 or max_digest_chars < 140:
+        total_now = sum(len(b) for b in digest_blocks)
+        raise SummarizerInputLimitExceededError(
+            f"まとめ役の設定上限（{max_input_chars}文字）が小さすぎるため中間要約を統合できません。確定を保留しました。",
+            input_chars=total_now + len(batch_system),
+            max_input_chars=max_input_chars,
+        )
+
     current_blocks = list(digest_blocks)
     last_model: str | None = None
     round_num = 1
 
-    while len(current_blocks) > 1 and sum(len(b) for b in current_blocks) > max_digest_chars:
+    while len("\n\n".join(current_blocks)) > max_digest_chars:
+        if round_num > max_rounds:
+            projected = len("\n\n".join(current_blocks))
+            raise SummarizerInputLimitExceededError(
+                f"中間要約の圧縮後も統合入力（約{projected}文字）が上限（{max_digest_chars}文字）を超過するため、"
+                "欠落防止のため議事録の確定を保留しました。",
+                input_chars=projected,
+                max_input_chars=max_input_chars,
+            )
+
+        piece_limit = max(120, min(max_batch_body_chars // 2, max_digest_chars))
+        split_blocks: list[str] = []
+        for block in current_blocks:
+            if len(block) > piece_limit:
+                split_blocks.extend(_split_oversized_digest_block(block, piece_limit))
+            else:
+                split_blocks.append(block)
+
         batches: list[list[str]] = []
         cur_batch: list[str] = []
         cur_len = 0
-        for block in current_blocks:
+        for block in split_blocks:
             add_len = len(block) + (2 if cur_batch else 0)
-            if cur_batch and cur_len + add_len > max_digest_chars:
+            if cur_batch and cur_len + add_len > max_batch_body_chars:
                 batches.append(cur_batch)
                 cur_batch = [block]
                 cur_len = len(block)
@@ -1467,18 +1723,10 @@ def _condense_digest_blocks_if_needed(
         if cur_batch:
             batches.append(cur_batch)
 
-        if len(batches) == len(current_blocks):
-            break
-
         next_blocks: list[str] = []
         for idx, batch in enumerate(batches, start=1):
-            batch_system = (
-                "あなたは長時間会議の『まとめ統合補助』です。"
-                "複数の区間メモを統合し、決定事項・担当・期限・要点を1つも落とさずJSONで整理してください。\n"
-                "出力スキーマ:\n"
-                '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限）"],"key_points":["要点"]}'
-            )
-            batch_user = "\n\n".join(batch)
+            batch_prefix = f"【対象区間】中間要約統合 ラウンド{round_num}-{idx}\n"
+            batch_user = batch_prefix + "\n\n".join(batch)
             parsed, used_model = _invoke_summarizer_json(
                 meeting_id,
                 [
@@ -1488,6 +1736,7 @@ def _condense_digest_blocks_if_needed(
                 model_override=model_override,
                 validator=_validate_chunk_summary_response,
                 num_ctx=num_ctx,
+                max_input_chars=max_input_chars,
             )
             last_model = used_model
             validated = _validate_chunk_summary_response(parsed)
@@ -1497,6 +1746,142 @@ def _condense_digest_blocks_if_needed(
         round_num += 1
 
     return current_blocks, last_model
+
+
+def _normalize_action_date_tokens(text: str) -> set[str]:
+    dates: set[str] = set()
+    for m in re.finditer(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+        dates.add(f"{int(m.group(1))}月{int(m.group(2))}日")
+    for m in re.finditer(r"(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)", text):
+        month = int(m.group(1))
+        day = int(m.group(2))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            dates.add(f"{month}月{day}日")
+    if not dates:
+        for m in re.finditer(
+            r"(今週|来週|再来週|今月|来月|明日|明後日|本日|今日)(?:中|末|[月火水木金土日]曜(?:日)?)?",
+            text,
+        ):
+            dates.add(m.group(0))
+    return dates
+
+
+def _clean_owner_candidate(raw: str) -> str | None:
+    cand = raw.strip()
+    cand = re.split(r"[/／・、,，\s（(]", cand)[0].strip()
+    cand = re.sub(r"(?:担当者|担当|さん|氏|様|殿)$", "", cand).strip()
+    cand = re.sub(r"^(?:担当[:：]?)", "", cand).strip()
+    if len(cand) < 1 or len(cand) > 16 or cand in _GENERIC_ACTION_OWNERS:
+        return None
+    if re.fullmatch(r"\d+[月日/]*", cand):
+        return None
+    return cand
+
+
+def _extract_action_owner(text: str) -> str | None:
+    bracket_match = re.search(r"【([^】]{1,24})】", text)
+    if bracket_match:
+        cleaned = _clean_owner_candidate(bracket_match.group(1))
+        if cleaned:
+            return cleaned
+
+    explicit_match = re.search(
+        r"担当(?:者)?\s*[:：はが]\s*([^\s、。/／（()）]{1,16})",
+        text,
+    )
+    if explicit_match:
+        cleaned_raw = re.sub(r"(?:で|が|は|にて)$", "", explicit_match.group(1))
+        cleaned = _clean_owner_candidate(cleaned_raw)
+        if cleaned:
+            return cleaned
+
+    colon_match = re.match(r"^\s*([一-龥ァ-ヶーA-Za-z]{2,10})(?:さん|氏|様)?\s*[:：]", text)
+    if colon_match:
+        cleaned = _clean_owner_candidate(colon_match.group(1))
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _extract_action_task_tokens(text: str, owner: str | None) -> set[str]:
+    stripped = re.sub(r"【[^】]*】", " ", text)
+    stripped = re.sub(r"\d{4}\s*年", " ", stripped)
+    stripped = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*日", " ", stripped)
+    stripped = re.sub(r"(?<!\d)\d{1,2}/\d{1,2}(?!\d)", " ", stripped)
+    tokens = _extract_semantic_tokens(stripped)
+    excluded = set(_GENERIC_ACTION_TASK_WORDS)
+    if owner:
+        excluded.add(owner.lower())
+        excluded.update(_extract_semantic_tokens(owner))
+    return {t for t in tokens if t not in excluded}
+
+
+def _find_suspected_omitted_chunk_actions(
+    chunk_digests: list[dict[str, Any]],
+    final_actions: list[str],
+) -> list[dict[str, str]]:
+    """区間要約で検出した担当・作業・期限の組み合わせが最終 next_actions に含まれているか照合する（#47）。"""
+    suspected: list[dict[str, str]] = []
+    seen_norms: set[str] = set()
+
+    prepared_finals = [
+        {
+            "text": fa,
+            "dates": _normalize_action_date_tokens(fa),
+            "tokens": _extract_semantic_tokens(fa),
+        }
+        for fa in final_actions
+        if isinstance(fa, str) and fa.strip()
+    ]
+
+    for chunk_entry in chunk_digests:
+        label = str(chunk_entry.get("label") or f"パート {chunk_entry.get('part', '?')}")
+        for raw_item in chunk_entry.get("action_items", []):
+            action_item = str(raw_item).strip()
+            if not action_item:
+                continue
+            norm = _norm_board_text(action_item)
+            if not norm or norm in seen_norms:
+                continue
+            seen_norms.add(norm)
+
+            owner = _extract_action_owner(action_item)
+            deadlines = _normalize_action_date_tokens(action_item)
+            task_tokens = _extract_action_task_tokens(action_item, owner)
+            if not owner and not deadlines and not task_tokens:
+                continue
+
+            matched = False
+            for pf in prepared_finals:
+                fa_text = pf["text"]
+                if owner and owner not in fa_text:
+                    continue
+                if deadlines and not all(
+                    (d in pf["dates"] or d in fa_text) for d in deadlines
+                ):
+                    continue
+                if task_tokens and not _tokens_overlap(
+                    action_item, task_tokens, fa_text, pf["tokens"]
+                ):
+                    continue
+                matched = True
+                break
+
+            if not matched:
+                missing_parts: list[str] = []
+                if owner:
+                    missing_parts.append(f"担当「{owner}」")
+                if deadlines:
+                    missing_parts.append(f"期限「{'・'.join(sorted(deadlines))}」")
+                anchor_desc = "・".join(missing_parts) if missing_parts else "該当作業内容"
+                suspected.append(
+                    {
+                        "chunk_label": label,
+                        "action_item": action_item,
+                        "reason": f"{anchor_desc}と作業内容の組み合わせが最終ネクストアクションで確認できませんでした。",
+                    }
+                )
+    return suspected
 
 
 def run_summarizer(
@@ -1509,6 +1894,7 @@ def run_summarizer(
     use_mock: bool = False,
     agenda_state: dict[str, Any] | None = None,
     facilitator_id: str | None = None,
+    allow_omissions: bool = False,
 ) -> dict[str, Any]:
     plain = _plain_board(current_board)
     persona = personas.get_persona(facilitator_id)
@@ -1522,6 +1908,9 @@ def run_summarizer(
             "input_chars": 0,
             "max_input_chars": 0,
             "utterance_count": len(utterances),
+            "chunk_digests": [],
+            "suspected_omissions": [],
+            "auto_retried_omissions": False,
             "notice": None,
         }
     else:
@@ -1548,7 +1937,7 @@ def run_summarizer(
         )
         input_chars = len(system_prompt) + len(user_prompt)
 
-        if input_chars <= max_input_chars or not utterances:
+        if input_chars <= max_input_chars:
             parsed, used_model = _invoke_summarizer_json(
                 meeting_id,
                 [
@@ -1558,6 +1947,7 @@ def run_summarizer(
                 model_override=model_override,
                 validator=_validate_summarizer_response,
                 num_ctx=num_ctx,
+                max_input_chars=max_input_chars,
             )
             closing, actions = _validate_summarizer_response(parsed)
             summary_meta = {
@@ -1567,29 +1957,115 @@ def run_summarizer(
                 "input_chars": input_chars,
                 "max_input_chars": max_input_chars,
                 "utterance_count": len(utterances),
+                "chunk_digests": [],
+                "suspected_omissions": [],
+                "auto_retried_omissions": False,
                 "notice": None,
             }
         else:
-            overhead = len(system_prompt) + len(title) + len(agenda_context) + len(board_json) + 256
-            effective_chunk_chars = min(chunk_chars, max(300, max_input_chars - overhead))
-            chunks = _split_utterances_into_chunks(utterances, effective_chunk_chars)
+            chunk_system = (
+                "あなたは長時間会議の『まとめ抽出エージェント』です。"
+                "割り当てられた区間から、決定事項・アクション（担当と期限）・重要論点を1件も漏らさずJSONで抽出してください。"
+                "該当がない配列は空配列 [] にしてください。\n"
+                "出力スキーマ:\n"
+                '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限目安）"],"key_points":["要点"]}'
+            )
+            prompt_title = title
+            prompt_agenda = agenda_context
+            fixed_meta_reserve = len(system_prompt) + 320
+            if fixed_meta_reserve >= max_input_chars:
+                raise SummarizerInputLimitExceededError(
+                    f"まとめ役の設定上限（{max_input_chars}文字）が指示文より短いため確定を保留しました。",
+                    input_chars=input_chars,
+                    max_input_chars=max_input_chars,
+                )
+            max_meta_chars = max(120, (max_input_chars - fixed_meta_reserve) // 3)
+            if len(prompt_title) + len(prompt_agenda) > max_meta_chars:
+                title_keep = min(len(prompt_title), max(40, max_meta_chars // 3))
+                prompt_title = prompt_title[:title_keep]
+                agenda_keep = max(40, max_meta_chars - len(prompt_title))
+                prompt_agenda = prompt_agenda[:agenda_keep]
+
             digest_blocks: list[str] = []
+            chunk_digests_meta: list[dict[str, Any]] = []
             used_model = ""
+
+            # ボード自体が長大な場合は分割抽出へ回し、最終統合プロンプトの超過を防ぐ
+            reduce_base_without_board = (
+                len(system_prompt)
+                + len(prompt_title)
+                + len(prompt_agenda)
+                + 240
+            )
+            board_inline_budget = max(200, (max_input_chars - reduce_base_without_board) // 3)
+            if len(board_json) <= board_inline_budget:
+                board_for_reduce = board_json
+            else:
+                board_chunk_header_len = (
+                    len(chunk_system) + len(prompt_title) + 140
+                )
+                avail_board_chunk = max_input_chars - board_chunk_header_len
+                if avail_board_chunk < 120:
+                    raise SummarizerInputLimitExceededError(
+                        f"議事ボード項目が設定上限（{max_input_chars}文字）内に分割できないため確定を保留しました。",
+                        input_chars=input_chars,
+                        max_input_chars=max_input_chars,
+                    )
+                board_chunks = _split_board_into_chunks(
+                    plain, min(chunk_chars, avail_board_chunk)
+                )
+                for b_idx, b_chunk in enumerate(board_chunks, start=1):
+                    b_label = f"ボード整理 {b_idx}/{len(board_chunks)}"
+                    b_user = (
+                        f"【会議名】{prompt_title}\n"
+                        f"【対象区間】{b_label}\n"
+                        f"【議事ボード区間内容】\n{b_chunk}"
+                    )
+                    b_parsed, used_model = _invoke_summarizer_json(
+                        meeting_id,
+                        [
+                            {"role": "system", "content": chunk_system},
+                            {"role": "user", "content": b_user},
+                        ],
+                        model_override=model_override,
+                        validator=_validate_chunk_summary_response,
+                        num_ctx=num_ctx,
+                        max_input_chars=max_input_chars,
+                    )
+                    b_digest = _validate_chunk_summary_response(b_parsed)
+                    digest_blocks.append(_format_digest_block(b_label, b_digest))
+                    chunk_digests_meta.append(
+                        {
+                            "part": b_idx,
+                            "label": b_label,
+                            "source": "board",
+                            "seq_start": None,
+                            "seq_end": None,
+                            "decisions": b_digest["decisions"],
+                            "action_items": b_digest["action_items"],
+                            "key_points": b_digest["key_points"],
+                        }
+                    )
+                board_for_reduce = "（長大ボードのため分割抽出サマリーに統合済み）"
+
+            chunk_header_len = len(chunk_system) + len(prompt_title) + 160
+            avail_utt_chunk = max_input_chars - chunk_header_len
+            if utterances and avail_utt_chunk < 120:
+                raise SummarizerInputLimitExceededError(
+                    f"発言ログを設定上限（{max_input_chars}文字）内に分割できないため確定を保留しました。",
+                    input_chars=input_chars,
+                    max_input_chars=max_input_chars,
+                )
+            effective_chunk_chars = min(chunk_chars, max(120, avail_utt_chunk))
+            chunks = _split_utterances_into_chunks(utterances, effective_chunk_chars)
 
             for idx, chunk in enumerate(chunks, start=1):
                 seq_start = chunk[0].get("seq_no", idx)
                 seq_end = chunk[-1].get("seq_no", seq_start)
-                chunk_system = (
-                    "あなたは長時間会議の『まとめ抽出エージェント』です。"
-                    "割り当てられた発言区間から、決定事項・アクション（担当と期限）・重要論点を1件も漏らさずJSONで抽出してください。"
-                    "該当がない配列は空配列 [] にしてください。\n"
-                    "出力スキーマ:\n"
-                    '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限目安）"],"key_points":["要点"]}'
-                )
+                part_label = f"パート {idx}/{len(chunks)}（発言 {seq_start}〜{seq_end}）"
                 chunk_user = (
-                    f"【会議名】{title}\n"
-                    f"【対象区間】パート {idx}/{len(chunks)}（発言 {seq_start}〜{seq_end}）\n"
-                    f"【現在のボード参考】\n{board_json}\n\n"
+                    f"【会議名】{prompt_title}\n"
+                    f"【対象区間】{part_label}\n"
                     f"【区間発言ログ】\n{_format_utterances(chunk)}"
                 )
                 chunk_parsed, used_model = _invoke_summarizer_json(
@@ -1601,32 +2077,42 @@ def run_summarizer(
                     model_override=model_override,
                     validator=_validate_chunk_summary_response,
                     num_ctx=num_ctx,
+                    max_input_chars=max_input_chars,
                 )
                 chunk_digest = _validate_chunk_summary_response(chunk_parsed)
-                digest_blocks.append(
-                    _format_digest_block(
-                        f"パート {idx}/{len(chunks)}（発言 {seq_start}〜{seq_end}）",
-                        chunk_digest,
-                    )
+                digest_blocks.append(_format_digest_block(part_label, chunk_digest))
+                chunk_digests_meta.append(
+                    {
+                        "part": idx,
+                        "label": part_label,
+                        "source": "utterances",
+                        "seq_start": seq_start,
+                        "seq_end": seq_end,
+                        "decisions": chunk_digest["decisions"],
+                        "action_items": chunk_digest["action_items"],
+                        "key_points": chunk_digest["key_points"],
+                    }
                 )
 
-            max_digest_chars = max(500, max_input_chars - overhead)
+            total_segments = len(digest_blocks)
+            reduce_prefix = (
+                f"【会議名】{prompt_title}\n【アジェンダ】\n{prompt_agenda}\n\n"
+                f"【最終ボード】\n{board_for_reduce}\n\n"
+                f"【分割抽出サマリー（全{total_segments}区間・冒頭〜終盤）】\n"
+            )
+            max_digest_chars = max_input_chars - len(system_prompt) - len(reduce_prefix) - 16
             condensed_blocks, condensed_model = _condense_digest_blocks_if_needed(
                 meeting_id,
                 digest_blocks,
                 max_digest_chars=max_digest_chars,
+                max_input_chars=max_input_chars,
                 model_override=model_override,
                 num_ctx=num_ctx,
             )
             if condensed_model:
                 used_model = condensed_model
 
-            reduce_user_prompt = (
-                f"【会議名】{title}\n【アジェンダ】\n{agenda_context}\n\n"
-                f"【最終ボード】\n{board_json}\n\n"
-                f"【分割抽出サマリー（全{len(chunks)}区間・冒頭〜終盤）】\n"
-                + "\n\n".join(condensed_blocks)
-            )
+            reduce_user_prompt = reduce_prefix + "\n\n".join(condensed_blocks)
             parsed, used_model = _invoke_summarizer_json(
                 meeting_id,
                 [
@@ -1636,21 +2122,89 @@ def run_summarizer(
                 model_override=model_override,
                 validator=_validate_summarizer_response,
                 num_ctx=num_ctx,
+                max_input_chars=max_input_chars,
             )
             closing, actions = _validate_summarizer_response(parsed)
+
+            suspected_omissions = _find_suspected_omitted_chunk_actions(
+                chunk_digests_meta, actions
+            )
+            auto_retried_omissions = False
+            if suspected_omissions:
+                omission_lines = "\n".join(
+                    f"- [{item['chunk_label']}] {item['action_item']}"
+                    for item in suspected_omissions
+                )
+                retry_appendix = (
+                    "\n\n【欠落補完の再確認依頼】\n"
+                    "前回の統合出力（next_actions）で、以下の区間抽出アクション（担当・作業・期限の組み合わせ）が確認できませんでした。"
+                    "既存のアクションを維持したまま、欠落項目も各1行内に担当・作業・期限を揃えて漏れなく含めて再出力してください:\n"
+                    f"{omission_lines}"
+                )
+                retry_user_prompt = reduce_user_prompt + retry_appendix
+                if len(system_prompt) + len(retry_user_prompt) <= max_input_chars:
+                    auto_retried_omissions = True
+                    retry_parsed, used_model = _invoke_summarizer_json(
+                        meeting_id,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": retry_user_prompt},
+                        ],
+                        model_override=model_override,
+                        validator=_validate_summarizer_response,
+                        num_ctx=num_ctx,
+                        max_input_chars=max_input_chars,
+                    )
+                    closing, actions = _validate_summarizer_response(retry_parsed)
+                    suspected_omissions = _find_suspected_omitted_chunk_actions(
+                        chunk_digests_meta, actions
+                    )
+
+            chunk_count_for_meta = len(chunks) if chunks else total_segments
+            notice_text = (
+                f"発言ログまたはボードが長いため（発言{len(utterances)}件・約{input_chars}文字）、"
+                f"{total_segments}区間に分割して決定事項・担当・期限を抽出・統合しました。"
+                "確定議事録の内容に漏れがないかご確認ください。"
+            )
+            if suspected_omissions and allow_omissions:
+                notice_text += (
+                    f"（利用者確認の上、未照合アクション候補 {len(suspected_omissions)} 件を含む状態で確定しました）"
+                )
             summary_meta = {
                 "strategy": "chunked",
                 "chunked": True,
-                "chunk_count": len(chunks),
+                "chunk_count": chunk_count_for_meta,
                 "input_chars": input_chars,
                 "max_input_chars": max_input_chars,
                 "utterance_count": len(utterances),
-                "notice": (
-                    f"発言ログが長いため（{len(utterances)}件・約{input_chars}文字）、"
-                    f"{len(chunks)}分割で冒頭〜終盤の決定事項・担当・期限を抽出して統合しました。"
-                    "確定議事録の内容に漏れがないかご確認ください。"
-                ),
+                "chunk_digests": chunk_digests_meta,
+                "suspected_omissions": suspected_omissions,
+                "auto_retried_omissions": auto_retried_omissions,
+                "notice": notice_text,
             }
+
+            if suspected_omissions and not allow_omissions:
+                md_draft = build_markdown(
+                    title, agenda, plain, actions, utterances, agenda_state=agenda_state
+                )
+                draft_result = {
+                    "spoken_closing": closing,
+                    "next_actions": actions,
+                    "markdown_report": md_draft,
+                    "model": used_model,
+                    "summary_meta": summary_meta,
+                }
+                missing_preview = " / ".join(
+                    f"{o['chunk_label']}: {o['action_item']}"
+                    for o in suspected_omissions[:3]
+                )
+                raise SummarizerOmissionSuspectedError(
+                    f"区間要約で検出したアクション（{len(suspected_omissions)}件: {missing_preview}）が"
+                    "最終ネクストアクションで確認できなかったため、議事録の確定を保留しました。"
+                    "該当箇所をご確認の上、ボード修正後に再実行するか、内容に問題なければそのまま確定してください。",
+                    suspected_omissions=suspected_omissions,
+                    draft_result=draft_result,
+                )
 
     md = build_markdown(title, agenda, plain, actions, utterances, agenda_state=agenda_state)
     return {
