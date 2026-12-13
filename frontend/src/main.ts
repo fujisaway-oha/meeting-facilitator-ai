@@ -31,6 +31,13 @@ import { MeetingSessionGuard } from "./session/MeetingSessionGuard";
 import { resolveBoardItemSubmitError } from "./session/boardEditConflict";
 import { computeMeetingEditUiState } from "./session/meetingEditState";
 import {
+  buildScribeRecoveryNotice,
+  extractSummaryNotice,
+  resolveReportNextActions,
+  type ScribeStatusInfo,
+  type SummaryMetaInfo,
+} from "./session/summaryPresentation";
+import {
   ContinuousListeningController,
   buildVoiceFollowUpHint,
   buildVoiceIdleHint,
@@ -909,9 +916,19 @@ function openReportModal(
   markdown: string,
   nextActions?: string[],
   board?: BoardMap,
+  summaryNotice?: string | null,
 ): void {
-  const resolvedActions =
-    nextActions && nextActions.length > 0 ? nextActions : extractNextActions(markdown, board);
+  const resolvedActions = resolveReportNextActions(
+    nextActions,
+    extractNextActions(markdown, board),
+  );
+
+  const noticeEl = document.getElementById("reportSummaryNotice");
+  if (noticeEl) {
+    const trimmedNotice = (summaryNotice || "").trim();
+    noticeEl.textContent = trimmedNotice;
+    noticeEl.hidden = !trimmedNotice;
+  }
 
   const ul = $<HTMLUListElement>("nextActionsList");
   ul.replaceChildren();
@@ -997,6 +1014,13 @@ function connectMeetingSocket(meetingId: string, sessionToken: number): void {
           currentMeeting.summary_markdown = msg.data.summary_markdown;
         }
         applyMeetingEditableState();
+        const wsSummaryNotice = extractSummaryNotice(
+          msg.data?.summary_meta as SummaryMetaInfo | undefined,
+        );
+        const reportDialogEl = document.getElementById("reportDialog") as HTMLDialogElement | null;
+        if (wsSummaryNotice && !reportDialogEl?.open) {
+          showToast(wsSummaryNotice, "info", 7000);
+        }
       } else if (msg.event === "scribe.error" && msg.data?.message) {
         showToast(
           `書記処理エラー（文字起こしは記録済み）: ${String(msg.data.message)}`,
@@ -2277,6 +2301,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
     board: BoardMap;
     agenda_state?: AgendaState;
     summarizing?: boolean;
+    scribe_status?: ScribeStatusInfo;
   }>(`/api/meetings/${meetingId}`, { signal });
 
   if (!meetingSession.isCurrent(sessionToken, meetingId)) return;
@@ -2297,6 +2322,13 @@ async function selectMeeting(meetingId: string): Promise<void> {
   applyAgendaState(detail.agenda_state || null);
   applyMeetingEditableState();
   connectMeetingSocket(meetingId, sessionToken);
+
+  if (detail.meeting.status !== "completed") {
+    const recoveryNotice = buildScribeRecoveryNotice(detail.scribe_status);
+    if (recoveryNotice) {
+      showToast(recoveryNotice.message, recoveryNotice.variant, 7000);
+    }
+  }
 }
 
 async function speakStartupGreeting(
@@ -2614,6 +2646,7 @@ async function startOrStopVoiceConversation(isAutoRestart = false): Promise<void
           board?: BoardMap;
           agenda_state?: AgendaState;
           facilitator_name?: string;
+          summary_meta?: SummaryMetaInfo;
         }>(`/api/meetings/${targetMeetingId}/voice-chat`, {
           method: "POST",
           body: fd,
@@ -2688,11 +2721,16 @@ async function startOrStopVoiceConversation(isAutoRestart = false): Promise<void
           currentMeeting.status = "completed";
           currentMeeting.summary_markdown = res.markdown_report || "";
           applyMeetingEditableState();
+          const summaryNotice = extractSummaryNotice(res.summary_meta);
           openReportModal(
             res.markdown_report || "",
             res.next_actions,
             currentBoard,
+            summaryNotice,
           );
+          if (summaryNotice) {
+            showToast(summaryNotice, "info", 7000);
+          }
         }
 
         listeningController.setInFlightVoiceRequest(false);
@@ -3380,6 +3418,7 @@ function bindEvents(): void {
         markdown_report: string;
         audio_url: string | null;
         agenda_state?: AgendaState;
+        summary_meta?: SummaryMetaInfo;
       }>(`/api/meetings/${targetMeetingId}/summarize`, {
         method: "POST",
         signal: meetingSession.currentSignal,
@@ -3402,7 +3441,16 @@ function bindEvents(): void {
         currentMeeting.summary_markdown = res.markdown_report;
       }
       applyMeetingEditableState();
-      openReportModal(res.markdown_report, res.next_actions, currentBoard);
+      const summaryNotice = extractSummaryNotice(res.summary_meta);
+      openReportModal(
+        res.markdown_report,
+        res.next_actions,
+        currentBoard,
+        summaryNotice,
+      );
+      if (summaryNotice) {
+        showToast(summaryNotice, "info", 7000);
+      }
 
       await playFacilitatorVoice(
         res.spoken_closing,

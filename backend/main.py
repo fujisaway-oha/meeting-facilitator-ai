@@ -61,12 +61,19 @@ scribe_coordinator = scribe_queue.MeetingScribeCoordinator(
 
 
 @app.on_event("startup")
-def on_startup() -> None:
+async def on_startup() -> None:
     db.init_db()
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
     config.MODELS_DIR.mkdir(parents=True, exist_ok=True)
     audio.cleanup_audio_cache()
+    recovered = scribe_coordinator.recover_pending_jobs(start_workers=True)
+    if recovered["pending"] or recovered["failed"]:
+        logger.info(
+            "Recovered scribe jobs on startup (pending=%d, failed=%d)",
+            recovered["pending"],
+            recovered["failed"],
+        )
 
 
 def _ensure_meeting_active(meeting_id: str) -> dict[str, Any]:
@@ -327,6 +334,18 @@ def api_get_meeting(meeting_id: str) -> dict[str, Any]:
     try:
         detail = db.get_meeting_detail(meeting_id)
         detail["summarizing"] = scribe_coordinator.is_summarizing(meeting_id)
+        job_summary = db.get_scribe_job_summary(meeting_id)
+        detail["scribe_status"] = {
+            "pending_count": max(
+                scribe_coordinator.pending_count(meeting_id),
+                int(job_summary.get("pending_count", 0)),
+            ),
+            "failed_count": max(
+                scribe_coordinator.failed_count(meeting_id),
+                int(job_summary.get("failed_count", 0)),
+            ),
+            "last_error": str(job_summary.get("last_error") or ""),
+        }
         return detail
     except KeyError:
         raise HTTPException(status_code=404, detail="会議が見つかりません。")
@@ -541,6 +560,7 @@ async def _execute_summarize_flow(
         "board": detail["board"],
         "agenda_state": final_agenda_state,
         "model": sum_res["model"],
+        "summary_meta": sum_res.get("summary_meta"),
         "facilitator_id": persona.id,
         "facilitator_name": persona.surname,
         "speaker_id": resolved_speaker,
@@ -554,7 +574,11 @@ async def _execute_summarize_flow(
     await ws_manager.broadcast(
         meeting_id,
         "meeting.completed",
-        {"meeting_id": meeting_id, "summary_markdown": sum_res["markdown_report"]},
+        {
+            "meeting_id": meeting_id,
+            "summary_markdown": sum_res["markdown_report"],
+            "summary_meta": sum_res.get("summary_meta"),
+        },
     )
     await ws_manager.broadcast(
         meeting_id,
