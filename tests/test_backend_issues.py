@@ -1787,7 +1787,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
         stale_version = int(detail["meeting"]["board_version"])
         target_id = detail["board"]["decisions"][0]["id"]
 
-        db.delete_board_item(self.meeting_id, target_id)
+        db.delete_board_item(self.meeting_id, target_id, expected_version=1)
 
         with self.assertRaises(db.BoardVersionConflictError):
             db.sync_board_from_scribe(
@@ -1849,13 +1849,14 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
 
             # 書記推論中に手動で削除・修正・保護を実行する
-            db.delete_board_item(self.meeting_id, delete_id)
+            db.delete_board_item(self.meeting_id, delete_id, expected_version=1)
             db.upsert_manual_board_item(
                 self.meeting_id,
                 category="decisions",
                 content="手動で修正済みの項目",
                 item_id=edit_id,
                 is_locked=True,
+                expected_version=1,
             )
             db.upsert_manual_board_item(
                 self.meeting_id,
@@ -1863,6 +1864,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                 content="保護対象未決項目",
                 item_id=lock_id,
                 is_locked=True,
+                expected_version=1,
             )
 
             release.set()
@@ -1922,7 +1924,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
             while not started.is_set():
                 await asyncio.sleep(0.01)
 
-            db.delete_board_item(self.meeting_id, delete_id)
+            db.delete_board_item(self.meeting_id, delete_id, expected_version=1)
             release.set()
             updated = await task
 
@@ -2002,7 +2004,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                             await asyncio.sleep(0.01)
 
                         if manual_action == "delete":
-                            db.delete_board_item(mid, target_id)
+                            db.delete_board_item(mid, target_id, expected_version=1)
                         elif manual_action == "edit_and_lock":
                             db.upsert_manual_board_item(
                                 mid,
@@ -2010,6 +2012,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                                 content="公開日 17日",
                                 item_id=target_id,
                                 is_locked=True,
+                                expected_version=1,
                             )
                         else:
                             db.upsert_manual_board_item(
@@ -2018,6 +2021,7 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                                 content="公開日 15日",
                                 item_id=target_id,
                                 is_locked=True,
+                                expected_version=1,
                             )
 
                         release.set()
@@ -2101,6 +2105,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
             content="デザイン案A（確定）",
             item_id=id_a,
             is_locked=True,
+            expected_version=1,
         )
         self.assertEqual(
             [(it["id"], it["content"], it["is_locked"]) for it in board3["requests"]],
@@ -2126,7 +2131,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
             {"decisions": ["一時項目"], "requests": [], "waiting_materials": [], "undecided": []},
         )
         item_id = board["decisions"][0]["id"]
-        db.delete_board_item(self.meeting_id, item_id)
+        db.delete_board_item(self.meeting_id, item_id, expected_version=1)
 
         with self.assertRaises(db.BoardItemNotFoundError):
             db.upsert_manual_board_item(
@@ -2135,6 +2140,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
                 content="更新後の項目",
                 item_id=item_id,
                 is_locked=True,
+                expected_version=1,
             )
 
     async def test_api_patch_board_item_returns_409_conflict_with_latest_board(self) -> None:
@@ -2143,7 +2149,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
             {"decisions": ["残存項目"], "requests": ["削除予定項目"], "waiting_materials": [], "undecided": []},
         )
         deleted_id = board["requests"][0]["id"]
-        db.delete_board_item(self.meeting_id, deleted_id)
+        db.delete_board_item(self.meeting_id, deleted_id, expected_version=1)
 
         def _make_stub_modules() -> dict[str, types.ModuleType]:
             fastapi_mod = types.ModuleType("fastapi")
@@ -2242,6 +2248,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
                     category="requests",
                     content="編集し直した内容",
                     is_locked=True,
+                    expected_version=1,
                 )
                 res = await backend_main.api_patch_board_item(self.meeting_id, body)
                 self.assertEqual(res.status_code, 409)
@@ -3015,6 +3022,539 @@ class TestIssue45ModelsConfigValidation(unittest.TestCase):
         _, st_no_yaml = config.load_models_config_with_status()
         self.assertTrue(st_no_yaml["used_fallback"])
         self.assertTrue(any("PyYAML" in e for e in st_no_yaml["errors"]))
+
+
+def _build_fastapi_stubs_for_main_tests() -> dict[str, types.ModuleType]:
+    fastapi_mod = types.ModuleType("fastapi")
+
+    class _FakeHTTPException(Exception):
+        def __init__(self, status_code: int, detail: str = "") -> None:
+            super().__init__(detail)
+            self.status_code = status_code
+            self.detail = detail
+
+    class _FakeFastAPI:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def on_event(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def middleware(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def get(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def post(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def patch(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def delete(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def websocket(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def mount(self, *args, **kwargs) -> None:
+            pass
+
+    for name in (
+        "Cookie",
+        "Depends",
+        "File",
+        "Form",
+        "Request",
+        "Response",
+        "UploadFile",
+        "WebSocket",
+        "WebSocketDisconnect",
+    ):
+        setattr(fastapi_mod, name, lambda *a, **kw: None)
+    fastapi_mod.FastAPI = _FakeFastAPI
+    fastapi_mod.HTTPException = _FakeHTTPException
+    fastapi_mod.status = types.SimpleNamespace(HTTP_401_UNAUTHORIZED=401)
+
+    responses_mod = types.ModuleType("fastapi.responses")
+
+    class _FakeJSONResponse:
+        def __init__(self, content, status_code: int = 200) -> None:
+            self.status_code = status_code
+            self.body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+
+    responses_mod.FileResponse = object
+    responses_mod.JSONResponse = _FakeJSONResponse
+
+    staticfiles_mod = types.ModuleType("fastapi.staticfiles")
+    staticfiles_mod.StaticFiles = lambda *a, **kw: None
+
+    pydantic_mod = types.ModuleType("pydantic")
+
+    class _FakeBaseModel:
+        def __init__(self, **kwargs) -> None:
+            for cls_attr in dir(self.__class__):
+                if not cls_attr.startswith("_"):
+                    setattr(self, cls_attr, getattr(self.__class__, cls_attr))
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    pydantic_mod.BaseModel = _FakeBaseModel
+    return {
+        "fastapi": fastapi_mod,
+        "fastapi.responses": responses_mod,
+        "fastapi.staticfiles": staticfiles_mod,
+        "pydantic": pydantic_mod,
+    }
+
+
+class TestIssue43TransactionBoundariesAndFailClosed(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue43境界検証案件", "テスト社")
+        self.project_id = project["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    def _new_meeting(self, title: str) -> str:
+        created = db.create_meeting(
+            project_id=self.project_id,
+            title=title,
+            agenda="1. 公開日決定",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        return created["meeting"]["id"]
+
+    async def test_utterance_and_scribe_job_commit_atomically_across_sync_and_async_kills(self) -> None:
+        """発言保存直後（キュー投入・同期書記実行前）に停止しても未処理ジョブが残り、再起動後に漏れなく反映される。"""
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                for path_mode in ("sync", "async"):
+                    with self.subTest(path_mode=path_mode):
+                        mid = self._new_meeting(f"発言直後停止-{path_mode}")
+                        if path_mode == "sync":
+                            with mock.patch.object(
+                                backend_main.scribe_coordinator,
+                                "run_sync_scribe",
+                                side_effect=SystemExit("killed-before-sync-scribe"),
+                            ):
+                                with self.assertRaises(SystemExit):
+                                    await backend_main._process_utterance_and_scribe(
+                                        meeting_id=mid,
+                                        text="公開日は15日に決定しました",
+                                        speaker="参加者",
+                                        source="manual",
+                                        model=None,
+                                        use_mock=True,
+                                    )
+                        else:
+                            with mock.patch.object(
+                                backend_main.scribe_coordinator,
+                                "enqueue",
+                                side_effect=SystemExit("killed-before-enqueue"),
+                            ):
+                                with self.assertRaises(SystemExit):
+                                    await backend_main._record_utterance_and_enqueue_scribe(
+                                        meeting_id=mid,
+                                        text="公開日は15日に決定しました",
+                                        speaker="参加者",
+                                        source="stt",
+                                        model=None,
+                                        use_mock=True,
+                                    )
+
+                        # 発言保存時点で同一トランザクションにより pending ジョブが記録されていること
+                        pre_summary = db.get_scribe_job_summary(mid)
+                        self.assertEqual(pre_summary["pending_count"], 1)
+                        self.assertEqual(pre_summary["failed_count"], 0)
+
+                        # 別プロセス（新Coordinator）での再起動＋締め処理で漏れなく1回だけ反映されること
+                        restarted_coord = scribe_queue.MeetingScribeCoordinator()
+                        recovered = restarted_coord.recover_pending_jobs(
+                            meeting_id=mid, start_workers=True
+                        )
+                        self.assertEqual(recovered, {"pending": 1, "failed": 0})
+                        await restarted_coord.ensure_ready_for_summarize(mid, timeout=3.0)
+
+                        detail = db.get_meeting_detail(mid)
+                        self.assertEqual(len(detail["utterances"]), 1)
+                        self.assertEqual(
+                            [it["content"] for it in detail["board"]["decisions"]],
+                            ["公開日は15日に決定しました"],
+                        )
+                        self.assertEqual(int(detail["meeting"]["board_version"]), 1)
+                        self.assertEqual(db.get_scribe_job_summary(mid)["pending_count"], 0)
+            finally:
+                sys.modules.pop("backend.main", None)
+
+    async def test_utterance_insert_rolls_back_if_scribe_job_insert_fails(self) -> None:
+        """同一トランザクション内の scribe_jobs 登録が失敗した場合、発言自体もロールバックされ孤立発言が残らない。"""
+        mid = self._new_meeting("トランザクションロールバック確認")
+        with self.assertRaises(Exception):
+            # CHECK または NOT NULL 違反を起こす不正値を渡して同一トランザクションのロールバックを確認
+            orig_get_conn = db.get_conn
+
+            class _FailingJobConnWrapper:
+                def __init__(self, conn):
+                    self._conn = conn
+
+                def __enter__(self):
+                    self._conn.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb):
+                    return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+                def execute(self, sql: str, params=()):
+                    if "INSERT INTO scribe_jobs" in sql:
+                        raise RuntimeError("simulated scribe_jobs write failure")
+                    return self._conn.execute(sql, params)
+
+            with mock.patch.object(
+                db, "get_conn", side_effect=lambda: _FailingJobConnWrapper(orig_get_conn())
+            ):
+                db.add_utterance(
+                    mid,
+                    text="公開日は15日に決定しました",
+                    speaker="参加者",
+                    source="stt",
+                    scribe_job_status="pending",
+                    scribe_use_mock=True,
+                )
+
+        detail = db.get_meeting_detail(mid)
+        self.assertEqual(detail["utterances"], [])
+        self.assertEqual(db.get_scribe_job_summary(mid)["pending_count"], 0)
+
+    async def test_board_sync_and_job_done_commit_atomically_without_reprocessing_after_restart(
+        self,
+    ) -> None:
+        """ボード保存とジョブ完了記録が同一トランザクションで確定し、保存直後に停止しても再起動時に再処理されない。"""
+        for mode in ("async", "sync"):
+            with self.subTest(mode=mode):
+                mid = self._new_meeting(f"ボード保存直後停止-{mode}")
+                utt = db.add_utterance(
+                    mid,
+                    text="公開日は15日に決定しました",
+                    speaker="参加者",
+                    source="stt",
+                    scribe_job_status="pending",
+                    scribe_use_mock=True,
+                )
+
+                async def _kill_on_broadcast(meeting_id: str, event: str, payload: dict):
+                    if event == "board.updated":
+                        raise SystemExit("killed-immediately-after-board-commit")
+
+                coord1 = scribe_queue.MeetingScribeCoordinator(broadcast_fn=_kill_on_broadcast)
+                if mode == "async":
+                    orig_sync = coord1._sync_scribe_board_with_rebase
+
+                    def _sync_then_crash(**kwargs):
+                        res = orig_sync(**kwargs)
+                        raise BaseException("killed-right-after-board-sync")
+
+                    with mock.patch.object(
+                        coord1, "_sync_scribe_board_with_rebase", side_effect=_sync_then_crash
+                    ):
+                        coord1.enqueue(
+                            meeting_id=mid,
+                            utterance=utt,
+                            model=None,
+                            use_mock=True,
+                            job_persisted=True,
+                        )
+                        worker = coord1._workers.get(mid)
+                        assert worker is not None
+                        with self.assertRaises(BaseException):
+                            await worker
+                else:
+                    orig_sync = coord1._sync_scribe_board_with_rebase
+
+                    def _sync_then_crash(**kwargs):
+                        orig_sync(**kwargs)
+                        raise BaseException("killed-right-after-sync-board-save")
+
+                    with mock.patch.object(
+                        coord1, "_sync_scribe_board_with_rebase", side_effect=_sync_then_crash
+                    ):
+                        with self.assertRaises(BaseException):
+                            await coord1.run_sync_scribe(
+                                meeting_id=mid,
+                                utterance=utt,
+                                model=None,
+                                use_mock=True,
+                            )
+
+                # ボード保存時点で既に scribe_jobs も done になっており、board_version=1 であること
+                after_crash = db.get_meeting_detail(mid)
+                self.assertEqual(int(after_crash["meeting"]["board_version"]), 1)
+                self.assertEqual(
+                    [it["content"] for it in after_crash["board"]["decisions"]],
+                    ["公開日は15日に決定しました"],
+                )
+                self.assertEqual(db.get_scribe_job_summary(mid)["pending_count"], 0)
+
+                # 再起動しても再処理は一切走らず board_version=1 のまま維持されること
+                reprocess_calls = 0
+                orig_run_scribe = agents.run_scribe
+
+                def _spy_scribe(*args, **kwargs):
+                    nonlocal reprocess_calls
+                    reprocess_calls += 1
+                    return orig_run_scribe(*args, **kwargs)
+
+                coord2 = scribe_queue.MeetingScribeCoordinator()
+                with mock.patch.object(agents, "run_scribe", side_effect=_spy_scribe):
+                    recovered = coord2.recover_pending_jobs(meeting_id=mid, start_workers=True)
+                    self.assertEqual(recovered, {"pending": 0, "failed": 0})
+                    await coord2.ensure_ready_for_summarize(mid, timeout=2.0)
+
+                self.assertEqual(reprocess_calls, 0)
+                final_detail = db.get_meeting_detail(mid)
+                self.assertEqual(int(final_detail["meeting"]["board_version"]), 1)
+                self.assertEqual(
+                    [it["content"] for it in final_detail["board"]["decisions"]],
+                    ["公開日は15日に決定しました"],
+                )
+
+    async def test_fail_closed_blocks_summarize_when_job_persistence_or_status_query_fails(
+        self,
+    ) -> None:
+        """ジョブ永続化または確定前のジョブ状態取得でDB例外が発生した場合は空扱いせず確定を保留する。"""
+        mid = self._new_meeting("DB障害時フェイルクローズ")
+        utt = db.add_utterance(mid, "公開日は15日に決定しました", "参加者", "stt")
+        coord = scribe_queue.MeetingScribeCoordinator()
+
+        # 1. enqueue 時のジョブ永続化失敗は握りつぶさず送出すること
+        with mock.patch.object(
+            db, "upsert_scribe_job", side_effect=RuntimeError("SQLite disk I/O error")
+        ):
+            with self.assertRaises(RuntimeError):
+                coord.enqueue(
+                    meeting_id=mid,
+                    utterance=utt,
+                    model=None,
+                    use_mock=True,
+                    job_persisted=False,
+                )
+
+        # 2. 確定前のジョブ一覧取得失敗・最終サマリ取得失敗はいずれも ScribeNotReadyError(state_unknown) で確定保留
+        with mock.patch.object(
+            db, "list_scribe_jobs", side_effect=RuntimeError("SQLite read failure")
+        ):
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx1:
+                await coord.ensure_ready_for_summarize(mid, timeout=1.0)
+        self.assertEqual(ctx1.exception.reason, "state_unknown")
+
+        with mock.patch.object(
+            db, "get_scribe_job_summary", side_effect=RuntimeError("SQLite summary failure")
+        ):
+            with self.assertRaises(scribe_queue.ScribeNotReadyError) as ctx2:
+                await coord.ensure_ready_for_summarize(mid, timeout=1.0)
+        self.assertEqual(ctx2.exception.reason, "state_unknown")
+        self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "active")
+
+
+class TestIssue56BoardVersionEnforcement(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue56検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="ボード更新削除版検証会議",
+            agenda="版管理必須化",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    async def test_update_and_delete_require_version_and_prevent_stale_overwrite_or_delete(
+        self,
+    ) -> None:
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                # 1. 新規追加は expected_version 省略で登録できる（version=1）
+                add_res = await backend_main.api_patch_board_item(
+                    self.meeting_id,
+                    backend_main.BoardItemPatchRequest(
+                        item_id=None,
+                        category="decisions",
+                        content="公開日 15日",
+                        is_locked=True,
+                        expected_version=None,
+                    ),
+                )
+                add_other = await backend_main.api_patch_board_item(
+                    self.meeting_id,
+                    backend_main.BoardItemPatchRequest(
+                        item_id=None,
+                        category="requests",
+                        content="ロゴは青系",
+                        is_locked=True,
+                    ),
+                )
+                item_main = add_other["board"]["decisions"][0]
+                item_other = add_other["board"]["requests"][0]
+                self.assertEqual(item_main["version"], 1)
+                self.assertEqual(item_other["version"], 1)
+
+                # 2. Aが版1を指定して更新（version: 1 -> 2）
+                res_a = await backend_main.api_patch_board_item(
+                    self.meeting_id,
+                    backend_main.BoardItemPatchRequest(
+                        item_id=item_main["id"],
+                        category="decisions",
+                        content="公開日 17日",
+                        is_locked=True,
+                        expected_version=1,
+                    ),
+                )
+                self.assertEqual(res_a["board"]["decisions"][0]["content"], "公開日 17日")
+                self.assertEqual(res_a["board"]["decisions"][0]["version"], 2)
+
+                # 3. Bが版を省略して既存項目を更新しようとすると拒否され変更されない（DB・API両方）
+                with self.assertRaises(ValueError):
+                    db.upsert_manual_board_item(
+                        self.meeting_id,
+                        category="decisions",
+                        content="版省略上書き",
+                        item_id=item_main["id"],
+                        is_locked=True,
+                        expected_version=None,
+                    )
+                with self.assertRaises(backend_main.HTTPException) as patch_omit_exc:
+                    await backend_main.api_patch_board_item(
+                        self.meeting_id,
+                        backend_main.BoardItemPatchRequest(
+                            item_id=item_main["id"],
+                            category="decisions",
+                            content="版省略上書き",
+                            is_locked=True,
+                            expected_version=None,
+                        ),
+                    )
+                self.assertEqual(patch_omit_exc.exception.status_code, 400)
+                self.assertEqual(
+                    db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]["content"],
+                    "公開日 17日",
+                )
+
+                # 4. Bが古い版1を指定して更新すると 409 で拒否され変更されない
+                stale_patch_res = await backend_main.api_patch_board_item(
+                    self.meeting_id,
+                    backend_main.BoardItemPatchRequest(
+                        item_id=item_main["id"],
+                        category="decisions",
+                        content="公開日 18日",
+                        is_locked=True,
+                        expected_version=1,
+                    ),
+                )
+                self.assertEqual(stale_patch_res.status_code, 409)
+                stale_patch_body = json.loads(stale_patch_res.body.decode("utf-8"))
+                self.assertEqual(stale_patch_body["error_code"], "board_item_version_conflict")
+                self.assertEqual(stale_patch_body["current_item"]["version"], 2)
+
+                # 5. 別項目のみ更新・削除する場合は各自の version=1 で正常に操作できる
+                other_upd = await backend_main.api_patch_board_item(
+                    self.meeting_id,
+                    backend_main.BoardItemPatchRequest(
+                        item_id=item_other["id"],
+                        category="requests",
+                        content="ロゴは緑系",
+                        is_locked=True,
+                        expected_version=1,
+                    ),
+                )
+                self.assertEqual(other_upd["board"]["requests"][0]["content"], "ロゴは緑系")
+                self.assertEqual(other_upd["board"]["requests"][0]["version"], 2)
+
+                # 6. 削除時に版を省略すると拒否され削除されない（DB・API両方）
+                with self.assertRaises(ValueError):
+                    db.delete_board_item(self.meeting_id, item_main["id"], expected_version=None)
+                with self.assertRaises(backend_main.HTTPException) as del_omit_exc:
+                    await backend_main.api_delete_board_item(
+                        self.meeting_id, item_main["id"], expected_version=None
+                    )
+                self.assertEqual(del_omit_exc.exception.status_code, 400)
+                self.assertEqual(
+                    len(db.get_meeting_detail(self.meeting_id)["board"]["decisions"]), 1
+                )
+
+                # 7. Bが古い版1で削除しようとすると 409 で拒否され最新内容が返り、項目は削除されない
+                stale_del_res = await backend_main.api_delete_board_item(
+                    self.meeting_id, item_main["id"], expected_version=1
+                )
+                self.assertEqual(stale_del_res.status_code, 409)
+                stale_del_body = json.loads(stale_del_res.body.decode("utf-8"))
+                self.assertEqual(stale_del_body["error_code"], "board_item_version_conflict")
+                self.assertEqual(stale_del_body["current_item"]["content"], "公開日 17日")
+                self.assertEqual(stale_del_body["current_item"]["version"], 2)
+                self.assertEqual(
+                    len(db.get_meeting_detail(self.meeting_id)["board"]["decisions"]), 1
+                )
+
+                # 8. 最新版（version=2）を指定すれば削除でき、再削除は 409 board_item_conflict になる
+                ok_del_res = await backend_main.api_delete_board_item(
+                    self.meeting_id, item_main["id"], expected_version=2
+                )
+                self.assertEqual(ok_del_res["board"]["decisions"], [])
+                self.assertEqual(ok_del_res["board"]["requests"][0]["content"], "ロゴは緑系")
+
+                already_del_res = await backend_main.api_delete_board_item(
+                    self.meeting_id, item_main["id"], expected_version=2
+                )
+                self.assertEqual(already_del_res.status_code, 409)
+                already_del_body = json.loads(already_del_res.body.decode("utf-8"))
+                self.assertEqual(already_del_body["error_code"], "board_item_conflict")
+                self.assertEqual(already_del_body["board"]["decisions"], [])
+            finally:
+                sys.modules.pop("backend.main", None)
 
 
 if __name__ == "__main__":

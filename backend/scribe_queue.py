@@ -16,13 +16,13 @@ BroadcastFn = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 
 class ScribeNotReadyError(RuntimeError):
-    """会議締め時にバックグラウンド書記の未完了または失敗が残っている場合のエラー（#26）。"""
+    """会議締め時にバックグラウンド書記の未完了・失敗・状態確認不能が残っている場合のエラー（#26, #43）。"""
 
     def __init__(
         self,
         message: str,
         *,
-        reason: Literal["timeout", "failed"],
+        reason: Literal["timeout", "failed", "state_unknown"],
         pending_count: int = 0,
         failed_count: int = 0,
     ) -> None:
@@ -243,7 +243,7 @@ class MeetingScribeCoordinator:
         )
         self._last_errors[meeting_id] = error_message
 
-    def _safe_upsert_job(
+    def _persist_job(
         self,
         *,
         meeting_id: str,
@@ -261,20 +261,28 @@ class MeetingScribeCoordinator:
             seq_no = int(raw_seq) if raw_seq is not None and str(raw_seq).strip() != "" else None
         except (TypeError, ValueError):
             seq_no = None
-        try:
-            db.upsert_scribe_job(
-                meeting_id=meeting_id,
-                utterance_id=str(uid),
-                seq_no=seq_no,
-                status=status,
-                model=model,
-                use_mock=use_mock,
-                last_error=last_error,
-            )
-        except Exception:
-            logger.exception("Failed to persist scribe job (utterance_id=%s)", uid)
+        db.upsert_scribe_job(
+            meeting_id=meeting_id,
+            utterance_id=str(uid),
+            seq_no=seq_no,
+            status=status,
+            model=model,
+            use_mock=use_mock,
+            last_error=last_error,
+        )
 
-    def _safe_update_job_status(
+    def _update_job_status(
+        self,
+        utterance: dict[str, Any],
+        status: str,
+        last_error: str = "",
+    ) -> None:
+        uid = utterance.get("id")
+        if not uid:
+            return
+        db.update_scribe_job_status(str(uid), status, last_error=last_error)
+
+    def _best_effort_update_job_status(
         self,
         utterance: dict[str, Any],
         status: str,
@@ -286,7 +294,7 @@ class MeetingScribeCoordinator:
         try:
             db.update_scribe_job_status(str(uid), status, last_error=last_error)
         except Exception:
-            logger.exception("Failed to update scribe job status (utterance_id=%s)", uid)
+            logger.exception("Failed to update scribe job status on cleanup (utterance_id=%s)", uid)
 
     def recover_pending_jobs(
         self,
@@ -357,9 +365,10 @@ class MeetingScribeCoordinator:
         base_board: dict[str, Any],
         base_version: int,
         proposed_board: dict[str, list[str]],
+        completed_utterance_id: str | None = None,
         max_retries: int = 5,
     ) -> dict[str, list[dict[str, Any]]] | None:
-        """推論中に手動編集が挟まった場合、最新ボードへ差分を再適用して同期する（#40）。"""
+        """推論中に手動編集が挟まった場合、最新ボードへ差分を再適用し、ジョブ完了記録と同一トランザクションで同期する（#40, #43）。"""
         target_board = proposed_board
         expected_version = base_version
 
@@ -385,6 +394,7 @@ class MeetingScribeCoordinator:
                     meeting_id,
                     target_board,
                     expected_version=expected_version,
+                    completed_utterance_id=completed_utterance_id,
                 )
             except db.BoardVersionConflictError:
                 continue
@@ -400,6 +410,7 @@ class MeetingScribeCoordinator:
             meeting_id,
             rebased,
             expected_version=int(latest["meeting"].get("board_version", 0)),
+            completed_utterance_id=completed_utterance_id,
         )
 
     async def _execute_sync_scribe(
@@ -426,30 +437,25 @@ class MeetingScribeCoordinator:
                     "Skipping sync scribe because meeting is completed (meeting_id=%s)",
                     meeting_id,
                 )
-                self._safe_upsert_job(
-                    meeting_id=meeting_id,
-                    utterance=utterance,
-                    status="skipped",
-                    model=model,
-                    use_mock=use_mock,
-                )
+                self._best_effort_update_job_status(utterance, "skipped")
                 return detail["board"]
 
             uid = utterance.get("id")
-            if uid:
-                self._active_sync_utterance_ids[meeting_id].add(str(uid))
-            self._safe_upsert_job(
-                meeting_id=meeting_id,
-                utterance=utterance,
-                status="processing",
-                model=model,
-                use_mock=use_mock,
-            )
+            uid_str = str(uid) if uid else None
+            if uid_str:
+                self._active_sync_utterance_ids[meeting_id].add(uid_str)
 
             base_board = detail["board"]
             base_version = int(detail["meeting"].get("board_version", 0))
             scoped_utterances = _filter_utterances_upto(detail["utterances"], utterance)
             try:
+                self._persist_job(
+                    meeting_id=meeting_id,
+                    utterance=utterance,
+                    status="processing",
+                    model=model,
+                    use_mock=use_mock,
+                )
                 new_plain_board = await asyncio.to_thread(
                     agents.run_scribe,
                     meeting_id,
@@ -461,8 +467,15 @@ class MeetingScribeCoordinator:
                     detail["agenda_state"],
                     utterance,
                 )
+                updated_board = self._sync_scribe_board_with_rebase(
+                    meeting_id=meeting_id,
+                    base_board=base_board,
+                    base_version=base_version,
+                    proposed_board=new_plain_board,
+                    completed_utterance_id=uid_str,
+                )
             except asyncio.CancelledError:
-                self._safe_update_job_status(utterance, "pending")
+                self._best_effort_update_job_status(utterance, "pending")
                 raise
             except Exception as exc:
                 if record_failure:
@@ -473,24 +486,18 @@ class MeetingScribeCoordinator:
                         is_completed = False
                     if not is_completed:
                         self._record_failed_item(meeting_id, utterance, model, use_mock, str(exc))
-                        self._safe_update_job_status(utterance, "failed", last_error=str(exc))
+                        self._best_effort_update_job_status(utterance, "failed", last_error=str(exc))
                 raise
             finally:
-                if uid:
+                if uid_str:
                     sync_ids = self._active_sync_utterance_ids.get(meeting_id)
                     if sync_ids is not None:
-                        sync_ids.discard(str(uid))
+                        sync_ids.discard(uid_str)
                         if not sync_ids:
                             self._active_sync_utterance_ids.pop(meeting_id, None)
 
-            updated_board = self._sync_scribe_board_with_rebase(
-                meeting_id=meeting_id,
-                base_board=base_board,
-                base_version=base_version,
-                proposed_board=new_plain_board,
-            )
             if updated_board is None:
-                self._safe_update_job_status(utterance, "skipped")
+                self._best_effort_update_job_status(utterance, "skipped")
                 try:
                     latest = db.get_meeting_detail(meeting_id)
                     logger.info(
@@ -505,8 +512,7 @@ class MeetingScribeCoordinator:
                     )
                     return {c: [] for c in db.CATEGORIES}
 
-            self._safe_update_job_status(utterance, "done")
-            self._remove_failed_utterance(meeting_id, uid)
+            self._remove_failed_utterance(meeting_id, uid_str)
             if broadcast_board:
                 await self._broadcast(meeting_id, "board.updated", {"board": updated_board})
             return updated_board
@@ -594,17 +600,19 @@ class MeetingScribeCoordinator:
         utterance: dict[str, Any],
         model: str | None,
         use_mock: bool,
+        job_persisted: bool = False,
     ) -> asyncio.Task[None]:
         text = str(utterance.get("text", "")).strip()
         speaker = str(utterance.get("speaker", "参加者")).strip() or "参加者"
         if not use_mock and agents.is_skippable_scribe_utterance(text, speaker):
-            self._safe_upsert_job(
-                meeting_id=meeting_id,
-                utterance=utterance,
-                status="skipped",
-                model=model,
-                use_mock=use_mock,
-            )
+            if not job_persisted:
+                self._persist_job(
+                    meeting_id=meeting_id,
+                    utterance=utterance,
+                    status="skipped",
+                    model=model,
+                    use_mock=use_mock,
+                )
             return asyncio.create_task(_noop())
 
         uid = utterance.get("id")
@@ -625,14 +633,15 @@ class MeetingScribeCoordinator:
 
                 return asyncio.create_task(_wait_active())
 
+        if not job_persisted:
+            self._persist_job(
+                meeting_id=meeting_id,
+                utterance=utterance,
+                status="pending",
+                model=model,
+                use_mock=use_mock,
+            )
         self._remove_failed_utterance(meeting_id, uid)
-        self._safe_upsert_job(
-            meeting_id=meeting_id,
-            utterance=utterance,
-            status="pending",
-            model=model,
-            use_mock=use_mock,
-        )
         item = _QueuedScribeItem(utterance=utterance, model=model, use_mock=use_mock)
         queue = self._queues[meeting_id]
         queue.append(item)
@@ -652,10 +661,12 @@ class MeetingScribeCoordinator:
             except KeyError:
                 return False
             if detail["meeting"].get("status") == "completed":
-                self._safe_update_job_status(item.utterance, "skipped")
+                self._best_effort_update_job_status(item.utterance, "skipped")
                 return False
 
-            self._safe_update_job_status(item.utterance, "processing")
+            uid = item.utterance.get("id")
+            uid_str = str(uid) if uid else None
+            self._update_job_status(item.utterance, "processing")
             base_board = detail["board"]
             base_version = int(detail["meeting"].get("board_version", 0))
             scoped_utterances = _filter_utterances_upto(detail["utterances"], item.utterance)
@@ -676,17 +687,17 @@ class MeetingScribeCoordinator:
                 base_board=base_board,
                 base_version=base_version,
                 proposed_board=new_plain_board,
+                completed_utterance_id=uid_str,
             )
             if updated_board is None:
-                self._safe_update_job_status(item.utterance, "skipped")
+                self._best_effort_update_job_status(item.utterance, "skipped")
                 logger.info(
                     "Skipping delayed scribe board update because meeting is completed or deleted (meeting_id=%s)",
                     meeting_id,
                 )
                 return False
 
-            self._safe_update_job_status(item.utterance, "done")
-            self._remove_failed_utterance(meeting_id, item.utterance.get("id"))
+            self._remove_failed_utterance(meeting_id, uid_str)
             await self._broadcast(meeting_id, "board.updated", {"board": updated_board})
             return True
 
@@ -711,12 +722,12 @@ class MeetingScribeCoordinator:
                     should_continue = await self._process_single_item(meeting_id, item)
                     if not should_continue:
                         for remaining_item in self._queues.pop(meeting_id, []):
-                            self._safe_update_job_status(remaining_item.utterance, "skipped")
+                            self._best_effort_update_job_status(remaining_item.utterance, "skipped")
                             remaining_item.done_event.set()
                         self._failed_items.pop(meeting_id, None)
                         break
                 except asyncio.CancelledError:
-                    self._safe_update_job_status(item.utterance, "pending")
+                    self._best_effort_update_job_status(item.utterance, "pending")
                     raise
                 except Exception as exc:
                     logger.exception("Background scribe failed (meeting_id=%s)", meeting_id)
@@ -727,7 +738,7 @@ class MeetingScribeCoordinator:
                         item.use_mock,
                         str(exc),
                     )
-                    self._safe_update_job_status(item.utterance, "failed", last_error=str(exc))
+                    self._best_effort_update_job_status(item.utterance, "failed", last_error=str(exc))
                     await self._broadcast(meeting_id, "scribe.error", {"message": str(exc)})
                 finally:
                     self._active_items[meeting_id] = None
@@ -802,17 +813,25 @@ class MeetingScribeCoordinator:
                 failed_count=failed,
             )
 
-        # まだメモリ上に復元されていないDB残留の未処理ジョブがあれば復元して待機する
+        # まだメモリ上に復元されていないDB残留の未処理ジョブがあれば復元して待機する（状態確認失敗時はフェイルクローズ）
         try:
             db_pending = db.list_scribe_jobs(
                 meeting_id=meeting_id,
                 statuses=("pending", "processing"),
                 active_meetings_only=True,
             )
-        except Exception:
-            db_pending = []
+            if db_pending:
+                self.recover_pending_jobs(meeting_id=meeting_id, start_workers=True)
+        except Exception as exc:
+            logger.exception("Failed to verify pending scribe jobs before summarize (meeting_id=%s)", meeting_id)
+            raise ScribeNotReadyError(
+                f"書記処理の保存状態を確認できないため、議事録の確定を保留しました（{exc}）。再度お試しください。",
+                reason="state_unknown",
+                pending_count=self.pending_count(meeting_id),
+                failed_count=len(self._failed_items.get(meeting_id, ())),
+            ) from exc
+
         if db_pending:
-            self.recover_pending_jobs(meeting_id=meeting_id, start_workers=True)
             done = await self.wait_for_meeting(meeting_id, timeout=resolved_timeout)
             if not done:
                 pending = self.pending_count(meeting_id)
@@ -824,7 +843,8 @@ class MeetingScribeCoordinator:
                     failed_count=failed,
                 )
 
-        failed_items = self._failed_items.pop(meeting_id, [])
+        mem_failed = list(self._failed_items.get(meeting_id, ()))
+        failed_items = list(mem_failed)
         seen_failed_ids = {
             str(it.utterance["id"]) for it in failed_items if it.utterance.get("id")
         }
@@ -834,8 +854,15 @@ class MeetingScribeCoordinator:
                 statuses=("failed",),
                 active_meetings_only=True,
             )
-        except Exception:
-            db_failed_jobs = []
+        except Exception as exc:
+            logger.exception("Failed to verify failed scribe jobs before summarize (meeting_id=%s)", meeting_id)
+            raise ScribeNotReadyError(
+                f"書記処理の失敗状態を確認できないため、議事録の確定を保留しました（{exc}）。再度お試しください。",
+                reason="state_unknown",
+                pending_count=self.pending_count(meeting_id),
+                failed_count=len(mem_failed),
+            ) from exc
+
         for job in db_failed_jobs:
             uid = job["utterance"].get("id")
             if uid and str(uid) in seen_failed_ids:
@@ -853,13 +880,29 @@ class MeetingScribeCoordinator:
                 self._last_errors[meeting_id] = str(job["last_error"])
 
         if failed_items:
-            for failed_item in failed_items:
-                self.enqueue(
-                    meeting_id=meeting_id,
-                    utterance=failed_item.utterance,
-                    model=failed_item.model,
-                    use_mock=failed_item.use_mock,
-                )
+            try:
+                for failed_item in failed_items:
+                    self.enqueue(
+                        meeting_id=meeting_id,
+                        utterance=failed_item.utterance,
+                        model=failed_item.model,
+                        use_mock=failed_item.use_mock,
+                    )
+                    if not failed_item.utterance.get("id"):
+                        cur_mem = self._failed_items.get(meeting_id)
+                        if cur_mem and failed_item in cur_mem:
+                            cur_mem.remove(failed_item)
+                            if not cur_mem:
+                                self._failed_items.pop(meeting_id, None)
+            except Exception as exc:
+                logger.exception("Failed to re-enqueue failed scribe jobs before summarize (meeting_id=%s)", meeting_id)
+                raise ScribeNotReadyError(
+                    f"未反映の書記ジョブの再実行準備に失敗したため、議事録の確定を保留しました（{exc}）。再度お試しください。",
+                    reason="state_unknown",
+                    pending_count=self.pending_count(meeting_id),
+                    failed_count=len(failed_items),
+                ) from exc
+
             retry_timeout = (
                 max(1.0, min(resolved_timeout, 15.0))
                 if resolved_timeout >= 1.0
@@ -883,5 +926,35 @@ class MeetingScribeCoordinator:
                     pending_count=0,
                     failed_count=remaining_failed,
                 )
+
+        # 最終確定前のDBジョブ状態確認（状態確認失敗・未処理残留・失敗残留はすべてフェイルクローズ）
+        try:
+            final_summary = db.get_scribe_job_summary(meeting_id)
+        except Exception as exc:
+            logger.exception("Failed final scribe job summary check before summarize (meeting_id=%s)", meeting_id)
+            raise ScribeNotReadyError(
+                f"書記処理の最終状態を確認できないため、議事録の確定を保留しました（{exc}）。再度お試しください。",
+                reason="state_unknown",
+                pending_count=self.pending_count(meeting_id),
+                failed_count=len(self._failed_items.get(meeting_id, ())),
+            ) from exc
+
+        db_final_pending = int(final_summary.get("pending_count", 0))
+        db_final_failed = int(final_summary.get("failed_count", 0))
+        if db_final_pending > 0:
+            raise ScribeNotReadyError(
+                f"現在、書記エージェントが議事ボードを更新中です（残り{db_final_pending}件）。反映完了後にもう一度「会議を締める」を実行してください。",
+                reason="timeout",
+                pending_count=db_final_pending,
+                failed_count=db_final_failed,
+            )
+        if db_final_failed > 0:
+            last_err = str(final_summary.get("last_error") or self._last_errors.get(meeting_id, "書記処理エラー"))
+            raise ScribeNotReadyError(
+                f"未反映の書記処理（{db_final_failed}件）に失敗したため会議を確定できませんでした（{last_err}）。再度お試しください。",
+                reason="failed",
+                pending_count=0,
+                failed_count=db_final_failed,
+            )
 
         self._last_errors.pop(meeting_id, None)

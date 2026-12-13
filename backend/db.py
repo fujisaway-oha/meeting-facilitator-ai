@@ -100,16 +100,18 @@ class BoardItemNotFoundError(KeyError):
 
 
 class BoardItemVersionConflictError(RuntimeError):
-    """複数端末からの同時編集により項目版数が一致しない場合のエラー（#51）。"""
+    """複数端末からの同時編集・削除により項目版数が一致しない場合のエラー（#51, #56）。"""
 
     def __init__(
         self,
         item_id: str,
         expected_version: int,
         current_item: dict[str, Any],
+        message: str | None = None,
     ) -> None:
         super().__init__(
-            "他の端末でこの議事項目が先に更新されました。最新の内容を確認した上で再度保存してください。"
+            message
+            or "他の端末でこの議事項目が先に更新されました。最新の内容を確認した上で再度保存してください。"
         )
         self.item_id = item_id
         self.expected_version = expected_version
@@ -798,10 +800,19 @@ def get_meeting_detail(meeting_id: str) -> dict[str, Any]:
 
 
 def add_utterance(
-    meeting_id: str, text: str, speaker: str = "参加者", source: str = "manual"
+    meeting_id: str,
+    text: str,
+    speaker: str = "参加者",
+    source: str = "manual",
+    *,
+    scribe_job_status: str | None = None,
+    scribe_model: str | None = None,
+    scribe_use_mock: bool = False,
 ) -> dict[str, Any]:
     uid = str(uuid.uuid4())
     now = _now_iso()
+    cleaned_speaker = speaker.strip() or "参加者"
+    cleaned_text = text.strip()
     with get_conn() as conn:
         row = conn.execute(
             "SELECT COALESCE(MAX(seq_no), 0) AS max_seq FROM utterances WHERE meeting_id = ?",
@@ -813,14 +824,33 @@ def add_utterance(
             INSERT INTO utterances (id, meeting_id, seq_no, speaker, text, source, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (uid, meeting_id, seq_no, speaker.strip() or "参加者", text.strip(), source, now),
+            (uid, meeting_id, seq_no, cleaned_speaker, cleaned_text, source, now),
         )
+        if scribe_job_status is not None:
+            conn.execute(
+                """
+                INSERT INTO scribe_jobs (
+                    utterance_id, meeting_id, seq_no, status, model, use_mock, last_error, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)
+                """,
+                (
+                    uid,
+                    meeting_id,
+                    seq_no,
+                    scribe_job_status,
+                    scribe_model,
+                    int(bool(scribe_use_mock)),
+                    now,
+                    now,
+                ),
+            )
     return {
         "id": uid,
         "meeting_id": meeting_id,
         "seq_no": seq_no,
-        "speaker": speaker.strip() or "参加者",
-        "text": text.strip(),
+        "speaker": cleaned_speaker,
+        "text": cleaned_text,
         "source": source,
         "created_at": now,
     }
@@ -1087,6 +1117,8 @@ def sync_board_from_scribe(
     meeting_id: str,
     new_board: dict[str, list[str]],
     expected_version: int | None = None,
+    *,
+    completed_utterance_id: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Single-Writer原則：手動ロック済み(is_locked=1)の項目は保護し、非ロック項目のみIDを維持しつつ差分同期する。"""
     now = _now_iso()
@@ -1207,7 +1239,29 @@ def sync_board_from_scribe(
                 (str(uuid.uuid4()), meeting_id, cat, cleaned, carried_from, now),
             )
 
+        if completed_utterance_id:
+            conn.execute(
+                """
+                UPDATE scribe_jobs
+                SET status = 'done', last_error = '', updated_at = ?
+                WHERE utterance_id = ?
+                """,
+                (now, completed_utterance_id),
+            )
+
     return get_meeting_detail(meeting_id)["board"]
+
+
+def _validate_expected_version(expected_version: int | None, *, action_label: str) -> int:
+    if expected_version is None or isinstance(expected_version, bool):
+        raise ValueError(f"既存項目の{action_label}には expected_version の指定が必要です。")
+    try:
+        ver = int(expected_version)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expected_version は 1 以上の整数で指定してください。") from exc
+    if ver < 1:
+        raise ValueError("expected_version は 1 以上の整数で指定してください。")
+    return ver
 
 
 def upsert_manual_board_item(
@@ -1220,35 +1274,26 @@ def upsert_manual_board_item(
 ) -> dict[str, list[dict[str, Any]]]:
     if category not in CATEGORIES:
         raise ValueError(f"Invalid category: {category}")
+    ver = _validate_expected_version(expected_version, action_label="更新") if item_id else None
     now = _now_iso()
     with get_conn() as conn:
-        if item_id:
-            if expected_version is not None:
-                cur = conn.execute(
-                    """
-                    UPDATE board_items
-                    SET category = ?, content = ?, is_locked = ?, version = version + 1, updated_at = ?
-                    WHERE id = ? AND meeting_id = ? AND version = ?
-                    """,
-                    (
-                        category,
-                        content.strip(),
-                        int(is_locked),
-                        now,
-                        item_id,
-                        meeting_id,
-                        int(expected_version),
-                    ),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE board_items
-                    SET category = ?, content = ?, is_locked = ?, version = version + 1, updated_at = ?
-                    WHERE id = ? AND meeting_id = ?
-                    """,
-                    (category, content.strip(), int(is_locked), now, item_id, meeting_id),
-                )
+        if item_id and ver is not None:
+            cur = conn.execute(
+                """
+                UPDATE board_items
+                SET category = ?, content = ?, is_locked = ?, version = version + 1, updated_at = ?
+                WHERE id = ? AND meeting_id = ? AND version = ?
+                """,
+                (
+                    category,
+                    content.strip(),
+                    int(is_locked),
+                    now,
+                    item_id,
+                    meeting_id,
+                    ver,
+                ),
+            )
             if cur.rowcount == 0:
                 existing = conn.execute(
                     "SELECT * FROM board_items WHERE id = ? AND meeting_id = ?",
@@ -1268,9 +1313,7 @@ def upsert_manual_board_item(
                 }
                 raise BoardItemVersionConflictError(
                     item_id=item_id,
-                    expected_version=int(expected_version)
-                    if expected_version is not None
-                    else int(current_item["version"]),
+                    expected_version=ver,
                     current_item=current_item,
                 )
         else:
@@ -1288,17 +1331,44 @@ def upsert_manual_board_item(
     return get_meeting_detail(meeting_id)["board"]
 
 
-def delete_board_item(meeting_id: str, item_id: str) -> dict[str, list[dict[str, Any]]]:
+def delete_board_item(
+    meeting_id: str,
+    item_id: str,
+    expected_version: int | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    ver = _validate_expected_version(expected_version, action_label="削除")
     with get_conn() as conn:
         cur = conn.execute(
-            "DELETE FROM board_items WHERE id = ? AND meeting_id = ?",
-            (item_id, meeting_id),
+            "DELETE FROM board_items WHERE id = ? AND meeting_id = ? AND version = ?",
+            (item_id, meeting_id, ver),
         )
-        if cur.rowcount > 0:
-            conn.execute(
-                "UPDATE meetings SET board_version = board_version + 1 WHERE id = ?",
-                (meeting_id,),
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT * FROM board_items WHERE id = ? AND meeting_id = ?",
+                (item_id, meeting_id),
+            ).fetchone()
+            if existing is None:
+                raise BoardItemNotFoundError(
+                    "削除対象の議事項目はすでに削除されています。最新のボードを確認してください。"
+                )
+            current_item = {
+                "id": existing["id"],
+                "category": existing["category"],
+                "content": existing["content"],
+                "is_locked": bool(existing["is_locked"]),
+                "carried_over": bool(existing["carried_from_meeting_id"]),
+                "version": int(existing["version"]) if existing["version"] is not None else 1,
+            }
+            raise BoardItemVersionConflictError(
+                item_id=item_id,
+                expected_version=ver,
+                current_item=current_item,
+                message="他の端末でこの議事項目が先に更新されたため削除を中止しました。最新の内容を確認した上で、必要であれば再度削除してください。",
             )
+        conn.execute(
+            "UPDATE meetings SET board_version = board_version + 1 WHERE id = ?",
+            (meeting_id,),
+        )
     return get_meeting_detail(meeting_id)["board"]
 
 
