@@ -1,6 +1,6 @@
 # Linux（Ubuntu / WSL2）Docker ＋ Ollama 導入手順
 
-Linux（Ubuntu 24.04 LTS / WSL2）環境で Docker Compose を用いて「AI会議ファシリテーター」を起動し、ホスト側の Ollama（`llama3.1:latest`）・コンテナ内の VOICEVOX Engine・`faster-whisper` による音声入力まで動作させるための手順書です。
+Linux（Ubuntu 24.04 LTS / WSL2）環境で Docker Compose を用いて「AI会議ファシリテーター（Beta v0.5）」を起動し、ホスト側の Ollama・コンテナ内の VOICEVOX Engine・`faster-whisper` による音声入力まで動作させるための手順書です。
 
 > [!NOTE]
 > * 本番環境が Linux の場合、WSL2 環境でも Windows 版 Docker Desktop ではなく **WSL2（Ubuntu）内に直接 Docker Engine を導入する構成**にすると、本番と同等の構成になり、ホスト側 Ollama への接続もシンプルになります。
@@ -13,9 +13,9 @@ Linux（Ubuntu 24.04 LTS / WSL2）環境で Docker Compose を用いて「AI会�
 * **OS**: Ubuntu 24.04 LTS（WSL2 利用時は `systemd` 有効状態）
 * **ホスト側 Ollama**: インストール済みで `ollama.service` が稼働していること
 * **ディスク・メモリ目安**:
-  * `llama3.1:latest` モデル: 約 4.9 GB
+  * 標準3モデル（`llama3.1:latest` 約 4.9 GB ＋ `qwen2.5:14b` 約 9.0 GB ＋ `gemma3:12b` 約 8.1 GB）
   * Docker イメージ（`app` + `voicevox/voicevox_engine:cpu-latest`）および Whisper モデル（`small`）: 数 GB
-  * メモリ: 16 GB クラス以上推奨
+  * メモリ目安: 標準3モデル同時常駐時は 32 GB 以上推奨（16 GB 環境では下記の単一モデル設定変更例を利用してください）
 
 ---
 
@@ -53,51 +53,15 @@ docker compose version
 
 ---
 
-## 3. Ollama の待受設定とモデル取得（`llama3.1:latest`）
+## 3. Ollama の待受設定と標準モデルの取得
 
-### 3.1 コンテナから接続できるよう待受アドレスを変更
+### 3.1 コンテナから接続できるよう待受アドレスと同時常駐を設定
 
 `compose.yaml` では `app` コンテナから `http://host.docker.internal:11434`（`host-gateway` 経由）でホスト側 Ollama に接続します。
-`ollama.service` の初期設定は `127.0.0.1:11434` のみ待受けるため、`0.0.0.0:11434` で待受けるように systemd override を追加します。
+`ollama.service` の初期設定は `127.0.0.1:11434` のみ待受けるため、`0.0.0.0:11434` で待受けるように systemd override を追加します。また、標準3モデル構成では役割切り替え時の再ロード遅延を防ぐため `OLLAMA_MAX_LOADED_MODELS` と `OLLAMA_KEEP_ALIVE` も合わせて設定します。
 
 ```bash
 sudo mkdir -p /etc/systemd/system/ollama.service.d
-sudo tee /etc/systemd/system/ollama.service.d/override.conf > /dev/null <<'EOF'
-[Service]
-Environment="OLLAMA_HOST=0.0.0.0:11434"
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl restart ollama
-ss -tulpn | grep 11434
-```
-
-`*:11434` または `0.0.0.0:11434` が表示されれば準備完了です。
-
-> [!TIP]
-> 本番 Linux（大容量メモリ／GPU環境）で複数モデルを同時常駐させる場合は、`override.conf` に `Environment="OLLAMA_MAX_LOADED_MODELS=4"` と `Environment="OLLAMA_KEEP_ALIVE=-1"` も追記してください（詳細は [README.md](../README.md) を参照）。
-
-### 3.2 モデルの取得（単一モデル構成の場合）
-
-`config/models.yaml` の既定モデルである `llama3.1:latest` を取得します（検証 PC・16 GB メモリ環境向け）。
-
-```bash
-ollama pull llama3.1:latest
-ollama list
-```
-
-> [!NOTE]
-> GPU なしの CPU 推論環境では、初回モデルロードや応答生成に数十秒かかる場合があります。タイムアウトが発生する場合は `config/models.yaml` の `ollama.request_timeout_sec`（初期値 `90`）を調整してください。
-
-### 3.3 役割別マルチモデル構成（司会・書記・まとめの 3 モデル分担）の事前準備
-
-本番機（NVIDIA GB10 などの大容量メモリ／GPU 環境）で **司会役（`facilitator`）・書記役（`scribe`）・まとめ役（`summarizer`）** に別々の LLM モデルを割り当てる場合は、オフラインにする前に以下の 3 点を実施します。
-
-#### (1) Ollama の複数モデル同時常駐設定
-
-複数モデルを同時にメモリ常駐させるため、`override.conf` に `OLLAMA_MAX_LOADED_MODELS` と `OLLAMA_KEEP_ALIVE` を設定します（未設定の場合、役割が切り替わるたびにモデルのアンロード／再ロードが走り大きな遅延が発生します）。
-
-```bash
 sudo tee /etc/systemd/system/ollama.service.d/override.conf > /dev/null <<'EOF'
 [Service]
 Environment="OLLAMA_HOST=0.0.0.0:11434"
@@ -107,44 +71,73 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl restart ollama
+ss -tulpn | grep 11434
 ```
 
-> [!IMPORTANT]
-> 3 モデルを同時常駐させるには、合計サイズに見合うメモリ／VRAM が必要です（例：`llama3.1:8b` + `qwen2.5:14b` + `qwen2.5:32b` で約 56〜81 GB 消費）。メモリに余裕がない PC では単一モデル構成（3.2）のまま運用してください。
+`*:11434` または `0.0.0.0:11434` が表示されれば準備完了です。
 
-#### (2) `config/models.yaml` で役割別モデルを指定
+### 3.2 標準3モデルの取得（`config/models.yaml` の標準設定）
 
-[config/models.yaml](../config/models.yaml) の各役割の `model` を書き換えます（`./config` はコンテナへマウントされているため、編集後はコンテナ再ビルド不要でそのまま反映されます）。
-
-```yaml
-agents:
-  scribe:
-    model: "qwen2.5:14b"          # 書記役（日本語整理・JSON出力安定性重視）
-    temperature: 0.1
-  facilitator:
-    model: "llama3.1:8b"          # 司会役（低遅延・自然な口語応答重視）
-    temperature: 0.4
-    cooldown_sec: 300
-    silence_wait_ms: 2500
-  summarizer:
-    model: "qwen2.5:32b"          # まとめ役（高品質な総括・ネクストアクション抽出）
-    temperature: 0.2
-```
-
-#### (3) 指定した全モデルを事前に `ollama pull` する
-
-`config/models.yaml` に記載したすべてのモデルをオンライン状態で事前取得します。
+現行の標準設定（[config/models.yaml](../config/models.yaml)）では、**進行役 `llama3.1:latest`・書記役 `qwen2.5:14b`・まとめ役 `gemma3:12b`** を使用します。オフラインにする前に、オンライン環境で 3 モデルすべてを事前取得してください。
 
 ```bash
-# 例（GB10 推奨の 3 モデル構成）
-ollama pull llama3.1:8b
+ollama pull llama3.1:latest
 ollama pull qwen2.5:14b
-ollama pull qwen2.5:32b
+ollama pull gemma3:12b
 ollama list
 ```
 
+> [!NOTE]
+> GPU なしの CPU 推論環境では、初回モデルロードや応答生成に数十秒かかる場合があります。タイムアウトが発生する場合は `config/models.yaml` の `ollama.request_timeout_sec`（初期値 `90`）を調整してください。
+
 > [!TIP]
-> アプリ画面右側の「⚙️ 設定」ドロワーにある **「LLMモデル上書き（空欄で役割別設定）」** は初期状態で空欄になっており、空欄のまま使うと自動的に `config/models.yaml` の役割別モデルが使用されます。設定ドロワー内で各役割の割当モデルと導入状態（`🟢 準備完了` / `⚠️ 未取得`）を確認でき、未取得モデルがある場合は画面右下にも警告通知が出ます。
+> アプリ画面右側の「⚙️ 設定」ドロワーにある **「LLMモデル上書き（空欄で役割別設定）」** は初期状態で空欄になっており、空欄のまま使うと自動的に `config/models.yaml` の役割別モデルが使用されます。設定ドロワー内で各役割の割当モデルと導入状態（`🟢 準備完了` / `⚠️ 未取得`）を確認でき、設定不備や未取得モデルがある場合は画面右下にも警告通知が出ます。
+
+### 3.3 設定変更例（環境に応じた別モデル構成への切り替え）
+
+標準構成以外を使いたい場合は、`./config/models.yaml` を編集して全ロールまたは特定ロールのモデルを差し替えられます（`./config` はコンテナへマウントされているため、編集後は再ビルド不要で反映されます）。
+
+#### 設定変更例 1：メモリ 16 GB クラスの検証 PC 向け単一モデル構成
+
+メモリに余裕がない PC で検証する場合は、3 役割をすべて `llama3.1:latest` に統一します。
+
+```yaml
+agents:
+  facilitator:
+    model: "llama3.1:latest"
+    temperature: 0.4
+    cooldown_sec: 300
+    silence_wait_ms: 2500
+  scribe:
+    model: "llama3.1:latest"
+    temperature: 0.1
+  summarizer:
+    model: "llama3.1:latest"
+    temperature: 0.2
+    num_ctx: 8192
+    max_input_chars: 12000
+    chunk_chars: 4500
+```
+
+この場合は `ollama pull llama3.1:latest` のみ取得すれば動作します。
+
+#### 設定変更例 2：大容量メモリ／NVIDIA GB10 向け別モデル構成
+
+大容量環境でまとめ役をより大型モデル（例：`qwen2.5:32b` や `gemma4:26b`）に変更する場合は、該当ロールの `model` を書き換えて事前に `ollama pull` してください。
+
+```yaml
+  summarizer:
+    model: "qwen2.5:32b"    # 例：大容量環境向けのまとめ役変更例
+    temperature: 0.2
+    num_ctx: 8192
+    max_input_chars: 12000
+    chunk_chars: 4500
+```
+
+```bash
+# 変更したモデルを追加取得する例
+ollama pull qwen2.5:32b
+```
 
 ---
 
@@ -202,7 +195,7 @@ docker compose -f compose.yaml -f compose.gpu.yaml exec app python -m backend.au
 Wi-Fi を切断する前に、以下の 3 点がローカルに揃っていることを確認してください（フロントエンド資産・VOICEVOX 話者データ・Silero VAD モデルはコンテナ内に同梱済みのため追加ダウンロード不要です）。
 
 1. **Docker イメージ（`app` / `voicevox`）**: `docker compose ps` で両サービスが `Up` であること
-2. **Ollama モデル**: `ollama list` に `config/models.yaml` の各役割（`facilitator` / `scribe` / `summarizer`）で指定した**すべてのモデル**が表示されること（複数モデル分担時はセクション 3.3 の `OLLAMA_MAX_LOADED_MODELS` 設定も完了していること）。画面の「⚙️ 設定」ドロワーでも役割ごとの `🟢 準備完了` を確認できます
+2. **Ollama モデル**: `ollama list` に `config/models.yaml` の各役割（`facilitator` / `scribe` / `summarizer`）で指定した**すべてのモデル**が表示されること（標準構成なら `llama3.1:latest`・`qwen2.5:14b`・`gemma3:12b`）。画面の「⚙️ 設定」ドロワーでも役割ごとの `🟢 準備完了` を確認できます
 3. **Whisper モデル**: `docker compose exec app python -m backend.audio --check` が `[OK]` になること
 
 ---
@@ -221,8 +214,8 @@ Wi-Fi を切断する前に、以下の 3 点がローカルに揃っている�
 1. ブラウザで **`http://localhost:8000`** を開く
    * **重要**: ブラウザのセキュリティ仕様（Secure Context 要件）により、`getUserMedia`（マイク入力）は `localhost` または HTTPS 環境でのみ動作します。`http://172.x.x.x:8000` 等の平文 IP アクセスではマイクがブロックされるため、`http://localhost:8000` を使用してください。
 2. 初期パスコード **`1234`** でログインする
-3. 画面上部のステータスバッジが **`🟢 LLM接続中`** と **`🟢 VOICEVOX`** になっていることを確認する
-4. 案件・会議を作成して会議画面へ進み、マイクアクセスを許可して音声対話や文字起こし・`llama3.1:latest` による応答が動作することを確認する
+3. 画面上部のステータスバッジが **`🟢 LLM接続中（自動）`** と **`🟢 VOICEVOX`** になっていることを確認する
+4. 案件・会議を作成して会議画面へ進み、マイクアクセスを許可して音声対話や文字起こし・議事ボード更新が動作することを確認する
 
 ---
 
@@ -230,8 +223,9 @@ Wi-Fi を切断する前に、以下の 3 点がローカルに揃っている�
 
 | 症状 | 主な原因と対処 |
 | :--- | :--- |
-| 画面が **`🟡 デモモード`** になり Ollama に繋がらない | ホスト側 Ollama が `127.0.0.1:11434` のみ待受になっている可能性があります。セクション 3.1 の `OLLAMA_HOST=0.0.0.0:11434` 設定と `sudo systemctl restart ollama` を確認してください。 |
-| `llama3.1:latest` 等の呼び出しがエラー・タイムアウトする | `ollama list` に `config/models.yaml` の全モデルがあるか確認してください。複数モデル分担時に毎回ロード待ちが発生する場合はセクション 3.3 の `OLLAMA_MAX_LOADED_MODELS` / `OLLAMA_KEEP_ALIVE` を設定してください。CPU 推論で時間がかかる場合は `config/models.yaml` の `request_timeout_sec` を増やしてください。 |
+| 画面が **`🟡 デモ動作（Ollama未接続）`** または **`🔴 Ollama未接続（接続エラー）`** になる | ホスト側 Ollama が `127.0.0.1:11434` のみ待受になっている可能性があります。セクション 3.1 の `OLLAMA_HOST=0.0.0.0:11434` 設定と `sudo systemctl restart ollama` を確認してください。 |
+| モデルの呼び出しがエラー・タイムアウトする | `ollama list` に `config/models.yaml` の全モデルがあるか確認してください。複数モデル分担時に毎回ロード待ちが発生する場合はセクション 3.1 の `OLLAMA_MAX_LOADED_MODELS` / `OLLAMA_KEEP_ALIVE` を設定してください。CPU 推論で時間がかかる場合は `config/models.yaml` の `request_timeout_sec` を増やしてください。 |
+| 画面右下に「モデル設定の読み込み不備」警告が出る | `config/models.yaml` の欠落・構文エラー・必須項目（`facilitator`/`scribe`/`summarizer` の `model`）不備により既定の `llama3.1:latest` へフォールバックしています。「⚙️ 設定」ドロワーで原因と実際の使用モデルを確認し、`config/models.yaml` を修正してください。 |
 | 画面右下に「Ollamaモデルが未取得です」と警告が出る | `config/models.yaml` で指定したモデルがホスト側 Ollama に `pull` されていません。オンライン環境で該当モデルを `ollama pull <モデル名>` で取得してください。 |
 | オフライン環境で「Whisperモデルが未取得」エラーが出る | Whisper モデルが `./data/whisper_models` に保存されていません。オンライン環境でセクション 5 の `docker compose exec app python -m backend.audio --download` を実行してください。 |
 | マイクボタンが動作しない | ブラウザのURLが `http://localhost:8000`（または HTTPS）になっているか、OS・ブラウザのマイク権限が許可されているか確認してください。 |

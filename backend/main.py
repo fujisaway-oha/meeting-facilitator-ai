@@ -27,7 +27,7 @@ from backend import agents, audio, auth, config, db, personas, scribe_queue
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AI Meeting Facilitator MVP", version="0.1.0")
+app = FastAPI(title="AI Meeting Facilitator", version="0.5.0-beta")
 
 
 class ConnectionManager:

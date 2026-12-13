@@ -1,6 +1,6 @@
 # AI会議ファシリテーター 開発引き継ぎ書 ＆ 開発ルール
 
-本書は、対面会議室向けローカルAIシステム「AI会議ファシリテーター」の開発を引き継ぐメンバー向けのオンボーディング資料および開発規約です。
+本書は、対面会議室向けローカルAIシステム「AI会議ファシリテーター（Beta v0.5）」の開発を引き継ぐメンバー向けのオンボーディング資料および開発規約です。
 
 ---
 
@@ -9,12 +9,12 @@
 * **GitHubリポジトリ**：https://github.com/fujisaway-oha/meeting-facilitator-ai
 * **Clone URL**：`https://github.com/fujisaway-oha/meeting-facilitator-ai.git`
 * **ブランチ構成**：
-  * `main`：本番・安定版ブランチ（※直接作業・直接push禁止）
-  * `develop`：現在の最新開発ブランチ（全画面アバターUI反映済み・**開発開始時はここから派生**）
-  * `feat/*`, `fix/*`：機能開発・修正用の作業ブランチ（PR #1: `feat/fullscreen-avatar-ui` 作成済み）
+  * `main`：既定・安定版ブランチ（**開発開始時は必ず `main` から作業ブランチを派生**。直接作業・直接push禁止）
+  * `feat/*`, `fix/*`, `docs/*`：機能開発・修正・ドキュメント更新用の作業ブランチ（作業完了後、`main` ベースで Pull Request を作成）
 * **関連設計ドキュメント（リポジトリ内）**：
-  * `docs/project-plan.md`：MVP先行型 開発計画書（全8週間ロードマップ・メモリ配分）
-  * `docs/requirements.md`：技術要件定義書（システム構成・全画面HUD仕様・SQLite ER図・API仕様）
+  * `docs/project-plan.md`：開発計画書（実用検証フェーズ Beta v0.5 の評価項目・モデル構成）
+  * `docs/requirements.md`：技術要件定義書（システム構成・3役仕様・全画面HUD仕様・SQLite ER図・API仕様）
+  * `docs/linux-setup.md`：Linux（Ubuntu / WSL2）Docker ＋ Ollama 導入手順
 
 ---
 
@@ -26,9 +26,9 @@
 > AIコーディングツールを利用する場合は、本セクション（2.1〜2.5）の内容をツールのプロジェクトルール（Rules / `AGENTS.md` 等）にも設定した上で作業してください。
 
 ### 2.1 Git・ブランチ運用とリリースの境界
-1. **本番ブランチ（`main` / `master`）での直接作業禁止**
+1. **既定ブランチ（`main` / `master`）での直接作業禁止**
    * `main` ブランチ上での直接ファイル編集、直接コミット、直接 `push` は一切行わないこと。
-   * 必ず `develop` または作業ブランチ（`feat/xxx`, `fix/xxx`）を切って実装・検証を行うこと。
+   * 必ず `main` を起点に作業ブランチ（`feat/xxx`, `fix/xxx`, `docs/xxx`）を切って実装・検証を行い、`main` をベースに Pull Request を作成すること。
 2. **本番ブランチへの自動マージ禁止**
    * AIエージェントやスクリプトによるマージコマンド（`gh pr merge`, 本番への `git merge` 等）の実行は厳禁とする。
    * 作業範囲は「作業ブランチでの実装・検証・PR作成・報告」までとし、**PRの最終確認およびマージボタンの押下は必ずプロジェクトオーナー（またはレビュアー）がGitHub上で手動で行う**こと。
@@ -65,26 +65,27 @@
 
 ## 3. システム概要・技術スタック
 
-* **コンセプト**：対面会議室のマイクスピーカー＋16:9横長モニターを介して会議に同席し、「書記役（4分類ボード整理）」「進行役（全画面アバター＋音声での声かけ）」「まとめ役（総括読み上げ＋議事録出力）」を担うWebシステム。
+* **コンセプト**：対面会議室のマイクスピーカー＋16:9横長モニターを介して会議に同席し、「進行役（全画面アバター＋音声進行）」「書記役（非同期4分類ボード整理）」「まとめ役（総括読み上げ＋議事録確定）」を担うWebシステム。
 * **ターゲット環境**：
   * **本番機**：Linux (`aarch64`) / NVIDIA GB10 Grace Blackwell / 128GB Unified Memory
-  * **開発・検証機**：大容量メモリ搭載 Mac（Mac mini 等）や一般的なDocker実行可能PC
+  * **開発・検証機**：大容量メモリ搭載 Mac（Mac mini 等）や一般的なDocker実行可能PC（Windows WSL2含む）
 * **構成技術**：
   * **Backend**：Python 3.11 / FastAPI / WebSocket / SQLite（WALモード）
   * **Frontend**：Vite + TypeScript（軽量SPA・16:9全画面スピーカービューHUD）
-  * **Local AI**：Ollama（`config/models.yaml` でモデル指定）、`faster-whisper`（ローカル音声認識）、`VOICEVOX Engine`（Docker同梱・ローカル音声合成）
+  * **Local AI**：Ollama（`config/models.yaml` 標準3モデル：進行 `llama3.1:latest`・書記 `qwen2.5:14b`・まとめ `gemma3:12b`）、`faster-whisper`（ローカル音声認識）、`VOICEVOX Engine`（Docker同梱・ローカル音声合成）
 
 ---
 
 ## 4. ローカル開発環境の起動手順
 
 ```bash
-# 1. develop ブランチをクローン
-git clone -b develop https://github.com/fujisaway-oha/meeting-facilitator-ai.git
+# 1. main ブランチをクローンし、作業ブランチを作成
+git clone https://github.com/fujisaway-oha/meeting-facilitator-ai.git
 cd meeting-facilitator-ai
+git checkout -b feat/your-task
 
 # 2. Docker Compose でビルド＆起動（Mac / 一般PC）
-docker compose up --build
+APP_PORT=127.0.0.1:8000 docker compose up --build
 
 # ※NVIDIA GPU搭載Linux機（GB10等）で起動する場合：
 # docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
@@ -92,39 +93,35 @@ docker compose up --build
 
 1. ブラウザで **`http://localhost:8000`** を開き、初期パスコード **`1234`** でログインします（環境変数 `APP_PASSCODE` で変更可）。
 2. ホストPC側で `Ollama` が起動していれば、`host.docker.internal:11434` 経由で自動接続されます（未起動PCでも内蔵デモモードで画面と音声対話を一通り確認できます）。
+3. 標準3モデルの事前取得手順・軽量PC向け設定変更例は [docs/linux-setup.md](linux-setup.md) を参照してください。
 
 ---
 
-## 5. 実装済み機能（`develop` ブランチ時点）
+## 5. 実装済み機能（Beta v0.5 / `main` ブランチ時点）
 
-* **全画面アバターUI（16:9スピーカービュー）**：
-  * 下部に直近4件の文字起こし＋AI発話字幕の半透明オーバーレイを常時表示
-  * 最下部に Zoom / Meet 風のコンパクト通話ドックを配置
-  * 右側の半透明サイドドロワー（`<dialog closedby="any">`）で、背面にアバターを残したまま「4分類議事ボード」「全文ログ・手入力」「設定・会議切替」を開閉可能
-* **双方向音声対話 ＆ エコー抑止**：
-  * 「🎙️ 声でAIと話す」から発話終了（約1.2秒の無音）を自動検知して `faster-whisper` で文字起こし → ボード反映 → `VOICEVOX` 音声＋口パクで返答（連続会話モード対応）
-  * AI発話中＋終了後300msのマイク遮断（自己音声エコー抑止ゲート）
-  * 声で「会議を締めてください／まとめて」と話しかけると、自動でまとめ役が起動し総括読み上げ＋確定議事録モーダルを表示
-* **SQLite永続化 ＆ 課題引き継ぎ**：
-  * 手動追加ロック（`🔒保護`：AI自動更新による上書き防止）
-  * 新規会議作成時に前回の「素材待ち」「未決定事項」を自動プリロード（Carry-over）
+* **全画面アバターUI（16:9スピーカービュー）＆ アジェンダ進行**：
+  * 左側HUDにアジェンダ進行状況（開始／一時停止／＋5分延長／次へ・残り時間自動声かけ）と直近文字起こし、右側HUDにライブ付箋ボード、下部にAI発話字幕とコンパクト通話ドックを配置
+  * 2.5D 女性アナウンサー（日向・朝倉・水瀬）に加え、VRM 3D・Three.js 3D・ループ動画・軽量2D SVGへ切替可能
+  * 右側の半透明サイドドロワー（`<dialog closedby="any">`）で「4分類議事ボード」「全文ログ」「設定」「アジェンダ」を開閉可能
+* **非同期書記 ＆ 呼びかけ応答**：
+  * 連続聴取中に通常発話は裏側の `MeetingScribeCoordinator` キューで直列に4分類ボードへ反映し、「日向さん、〜」等の呼びかけ・進行指示にのみ `foreground_priority` 下で進行役が音声回答
+  * AI発話中＋終了後500msのマイク遮断（自己音声エコー抑止ゲート）
+  * 声またはボタンで「会議を締める」を実行すると、未完了／失敗の書記処理を待機・再試行してからまとめ役が起動（長文時は分割要約・必須項目検証付き）
+* **SQLite永続化・競合防止・再起動復元 ＆ 状態通知**：
+  * ボード項目IDの維持、推論中手動変更のリベース保護（`board_version`）、複数端末同時編集の楽観ロック（`board_items.version`）、書記ジョブ状態の永続化と再起動復元（`scribe_jobs`）
+  * 新規会議作成時に前回の「素材待ち」「未決定事項」を自動引き継ぎ（Carry-over）
+  * AI動作モード（自動／Ollama固定／デモ固定）と接続状態の正確な表示区別、`config/models.yaml` 不備時の既定フォールバック通知
 
 ---
 
-## 6. 今後お願いしたい開発タスク（優先順）
+## 6. 今後の検証・開発タスク（実用検証フェーズ Beta v0.5 → v1.0）
 
-詳細は `docs/project-plan.md` および `docs/requirements.md` を参照してください。
+評価基準の詳細は [docs/project-plan.md](project-plan.md) を参照してください。
 
-1. **全画面アバターUIのブラッシュアップ ＆ 実動画組み込み**
-   * モニター実機での視認性・文字サイズ・アニメーション調整
-   * `static/videos/idle.mp4` および `talk.mp4` 配置時のシームレスなクロスフェード切替調整
-2. **実LLM接続での検証・プロンプトチューニング**
-   * 大容量メモリ環境（Mac mini / GB10）の Ollama（`Llama 3.1` / `Qwen 2.5` / `Gemma 2` 等）と接続し、書記の4分類抽出精度および進行役の発話品質を調整
-3. **3並列マルチエージェント化（Beta v0.5）**
-   * 非同期イベントキューを導入し、「書記 (`Scribe`)」「抜け漏れ監査 (`Auditor`)」「進行 (`Facilitator`)」を独立ワーカーとして分離
-   * `config/models.yaml` と `OLLAMA_MAX_LOADED_MODELS` を用い、エージェントごとに異なるLLMモデルを同時常駐させて並列稼働させる
-4. **常時VAD連続聞き取り ＆ 介入タイミング制御（Beta v0.5）**
-   * ボタン押下なしで会話の切れ目ごとに自動文字起こしを行う常時聞き取りモードの追加
-   * 人間の会話を遮らないよう「2.5秒以上の無音区間」と「クールダウン時間」を満たしたときだけ進行役が声をかける制御の実装
-5. **案件管理・過去議事録ビューアの拡充（v1.0）**
-   * 社内LANの自席PCから案件一覧・過去議事録・未解決課題を横断検索・インライン編集できる管理画面の整備
+1. **実会議・長時間模擬会議での評価（正確性・応答速度・安定性・操作性）**
+   * 実機（Mac mini / GB10 + Ollama 実モデル）で 15〜60 分規模の会議を通し検証し、プロンプトや `config/models.yaml` パラメータ（`temperature` / `num_ctx` / `max_input_chars`）を微調整する
+2. **オープン課題・運用方針の詰め**
+   * 再起動境界（発言保存とジョブ登録、ボード更新と完了記録のトランザクション統合等：#43 追加検証指摘）の堅牢化
+   * LAN共同利用時の初期パスコード・署名鍵の運用ルール決定（#46 保留中）
+3. **v1.0 リリースに向けたUI・運用整備**
+   * 実会議室モニターでの視認性・操作性フィードバックの反映と運用マニュアル整備
