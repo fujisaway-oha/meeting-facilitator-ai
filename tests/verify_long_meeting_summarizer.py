@@ -198,7 +198,9 @@ def evaluate_summarizer_output(
         action_keywords = tuple(marker.get("task_action_keywords") or ())
 
         def _line_matches_marker(line: str) -> bool:
-            line_owners = agents._extract_all_action_owners(line)
+            line_owners = agents._extract_all_action_owners(
+                line, known_owners=all_expected_owners
+            )
             if len(line_owners) > 1:
                 return False
             if line_owners and line_owners != {owner}:
@@ -217,6 +219,8 @@ def evaluate_summarizer_output(
 
             line_verbs = agents._extract_action_verbs(line)
             if line_verbs & agents._DESTRUCTIVE_ACTION_VERBS:
+                return False
+            if agents._is_action_negated(line, line_verbs):
                 return False
             if action_keywords and not any(ak in line for ak in action_keywords):
                 return False

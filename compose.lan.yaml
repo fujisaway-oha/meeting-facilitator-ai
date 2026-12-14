@@ -27,8 +27,13 @@ services:
       LAN_ALLOWED_CIDRS: "${LAN_ALLOWED_CIDRS:-private_ranges}"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./data/caddy/data:/data
-      - ./data/caddy/config:/config
+      - caddy_data:/data
+      - caddy_config:/config
     depends_on:
       - app
     restart: unless-stopped
+
+volumes:
+  # Caddyの内部CA秘密鍵・証明書は app コンテナの ./data マウントから分離して保持する
+  caddy_data:
+  caddy_config:

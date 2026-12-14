@@ -4206,6 +4206,338 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(agents._find_suspected_omitted_chunk_actions(digests, valid), [])
 
+    async def test_negated_action_is_rejected_and_blocks_completion_while_normal_forms_pass(
+        self,
+    ) -> None:
+        """否定文で作業意味が反転した場合は本体・api_summarizeともに保留し、意味不変の正常例は通過する（PR#64 ①）。"""
+        digests = [
+            {"label": "パート 1/3", "action_items": ["【佐藤】トップ画面仕様書を共有（6月10日）"]},
+            {"label": "パート 2/3", "action_items": ["【鈴木】ワイヤーフレームを提出（6月18日）"]},
+            {"label": "パート 3/3", "action_items": ["【高橋】検証環境を構築して報告（6月25日）"]},
+        ]
+
+        # 否定反転例: 「共有する→共有しない」「提出する→提出しない」「提出は不要」
+        negated_cases = [
+            (
+                "佐藤",
+                [
+                    "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "鈴木",
+                [
+                    "【佐藤】トップ画面仕様書を共有（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出しない（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "鈴木",
+                [
+                    "【佐藤】トップ画面仕様書を共有（6月10日）",
+                    "【鈴木】ワイヤーフレームの提出は不要（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+        ]
+        for expected_owner, candidate_actions in negated_cases:
+            with self.subTest(expected_owner=expected_owner, actions=candidate_actions):
+                omitted = agents._find_suspected_omitted_chunk_actions(digests, candidate_actions)
+                self.assertTrue(
+                    any(expected_owner in it["action_item"] for it in omitted),
+                    msg=f"expected omission for {expected_owner}, got {omitted}",
+                )
+
+        # 意味が変わらない正常例（「共有する」「共有します」「提出する」「抜け漏れがないか確認」）
+        normal_actions = [
+            "【佐藤】トップ画面仕様書を共有します（6月10日）",
+            "【鈴木】ワイヤーフレームを提出する（6月18日）",
+            "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
+        ]
+        self.assertEqual(agents._find_suspected_omitted_chunk_actions(digests, normal_actions), [])
+
+        # api_summarize 経由でも「共有しない」は HTTP 409 で保留（active 維持）されること
+        from tests import verify_long_meeting_summarizer as verifier
+
+        scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+        mid = self._new_meeting("否定文反転保留テスト")
+        for u in scenario["utterances"]:
+            db.add_utterance(mid, text=u["text"], speaker=u["speaker"], source="stt")
+        db.sync_board_from_scribe(
+            mid,
+            {
+                "decisions": [it["content"] for it in scenario["board"]["decisions"]],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            },
+        )
+
+        def _fake_negated_ollama(meeting_id, role, messages, **kwargs):
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                decisions, actions = [], []
+                if "ミドリポータル" in user_c:
+                    decisions.append("ミドリポータルに決定")
+                    actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                if "お問い合わせフォーム" in user_c:
+                    decisions.append("お問い合わせフォーム2系統")
+                    actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                if "負荷テスト" in user_c:
+                    decisions.append("本番リハーサル実施")
+                    actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
+            return (
+                {
+                    "spoken_closing": "まとめます。",
+                    "next_actions": [
+                        "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                        "【鈴木】ワイヤーフレームを提出（6月18日）",
+                        "【高橋】検証環境を構築して報告（6月25日）",
+                    ],
+                },
+                "gemma3:12b",
+            )
+
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_negated_ollama
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    res = await backend_main.api_summarize(
+                        mid,
+                        backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                    )
+                self.assertEqual(res.status_code, 409)
+                body = json.loads(res.body.decode("utf-8"))
+                self.assertEqual(body["error_code"], "summarizer_omission_suspected")
+                self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "active")
+            finally:
+                sys.modules.pop("backend.main", None)
+
+    def test_owner_target_slash_format_allowed_while_multi_owner_mix_still_rejected(
+        self,
+    ) -> None:
+        """旧「【佐藤/設計】」形式を複数担当と誤認せず、実際の2人混在（【佐藤/鈴木】等）は検出し続ける（PR#64 ②）。"""
+        digests = [
+            {"label": "パート 1/3", "action_items": ["【佐藤/設計】トップ画面仕様書を共有（6月10日）"]},
+            {"label": "パート 2/3", "action_items": ["【鈴木】ワイヤーフレームを提出（6月18日）"]},
+            {"label": "パート 3/3", "action_items": ["【高橋】検証環境を構築して報告（6月25日）"]},
+        ]
+        # 1. 【佐藤/設計】形式でも【佐藤】統一形式でも欠落候補0件
+        for ok_first in (
+            "【佐藤/設計】トップ画面仕様書を共有（6月10日）",
+            "【佐藤】トップ画面仕様書を共有（6月10日）",
+        ):
+            self.assertEqual(
+                agents._find_suspected_omitted_chunk_actions(
+                    digests,
+                    [
+                        ok_first,
+                        "【鈴木】ワイヤーフレームを提出（6月18日）",
+                        "【高橋】検証環境を構築して報告（6月25日）",
+                    ],
+                ),
+                [],
+            )
+
+        # 2. 実際に2人の担当者が混在する場合は引き続き欠落検出されること
+        mixed = [
+            "【佐藤/鈴木】トップ画面仕様書を共有（6月10日）",
+            "【高橋】検証環境を構築して報告（6月25日）",
+        ]
+        omitted = agents._find_suspected_omitted_chunk_actions(digests, mixed)
+        self.assertGreaterEqual(len(omitted), 2)
+
+    async def test_agenda_extend_or_switch_invalidates_draft_while_elapsed_time_alone_commits(
+        self,
+    ) -> None:
+        """確認待ち中に議題延長・切替時は再確認を求め、時間経過のみなら同じ draft_id で確定できる（PR#64 ③）。"""
+        from datetime import datetime, timezone
+        from tests import verify_long_meeting_summarizer as verifier
+
+        scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+
+        def _create_meeting_with_agenda(title: str) -> tuple[str, str, str]:
+            created = db.create_meeting(
+                project_id=self.project_id,
+                title=title,
+                agenda="当初10分で進捗確認予定",
+                duration_minutes=30,
+                carry_over=False,
+                agenda_items=[
+                    {"title": "進捗確認", "allocated_minutes": 10, "goal": "課題整理"},
+                    {"title": "次期計画", "allocated_minutes": 20, "goal": "合意形成"},
+                ],
+            )
+            mid = created["meeting"]["id"]
+            items = created["agenda_state"]["items"]
+            db.start_agenda(mid, items[0]["id"])
+            for u in scenario["utterances"]:
+                db.add_utterance(mid, text=u["text"], speaker=u["speaker"], source="stt")
+            db.sync_board_from_scribe(
+                mid,
+                {
+                    "decisions": [it["content"] for it in scenario["board"]["decisions"]],
+                    "requests": [],
+                    "waiting_materials": [],
+                    "undecided": [],
+                },
+            )
+            return mid, items[0]["id"], items[1]["id"]
+
+        def _fake_dropping_suzuki(meeting_id, role, messages, **kwargs):
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                decisions, actions = [], []
+                if "ミドリポータル" in user_c:
+                    decisions.append("ミドリポータルに決定")
+                    actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                if "お問い合わせフォーム" in user_c:
+                    decisions.append("お問い合わせフォーム2系統")
+                    actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                if "負荷テスト" in user_c:
+                    decisions.append("本番リハーサル実施")
+                    actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
+            return (
+                {
+                    "spoken_closing": "まとめます。",
+                    "next_actions": [
+                        "【佐藤】トップ画面仕様書を共有（6月10日）",
+                        "【高橋】検証環境を構築して報告（6月25日）",
+                    ],
+                },
+                "gemma3:12b",
+            )
+
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                # 1. 議題延長（10分 -> 15分）時は古い draft_id を無効化して再確認(409)にする
+                mid_ext, item1_ext, _ = _create_meeting_with_agenda("延長検知テスト")
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_dropping_suzuki
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    hold_ext = await backend_main.api_summarize(
+                        mid_ext,
+                        backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                    )
+                self.assertEqual(hold_ext.status_code, 409)
+                draft_ext = json.loads(hold_ext.body.decode("utf-8"))["draft_id"]
+
+                db.extend_agenda_item(mid_ext, item1_ext, 5)
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_dropping_suzuki
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    retry_ext = await backend_main.api_summarize(
+                        mid_ext,
+                        backend_main.SummarizeRequest(
+                            use_mock=False, force_complete=True, draft_id=draft_ext
+                        ),
+                    )
+                self.assertEqual(retry_ext.status_code, 409)
+                retry_ext_body = json.loads(retry_ext.body.decode("utf-8"))
+                self.assertNotEqual(retry_ext_body["draft_id"], draft_ext)
+                self.assertEqual(db.get_meeting_detail(mid_ext)["meeting"]["status"], "active")
+                self.assertIn("予定 15分", retry_ext_body["draft_summary"]["markdown_report"])
+                self.assertIn(
+                    "補足メモ（会議作成時の当初予定・メモ）",
+                    retry_ext_body["draft_summary"]["markdown_report"],
+                )
+
+                # 2. 議題切り替え時も古い draft_id を無効化して再確認(409)にする
+                mid_adv, _, _ = _create_meeting_with_agenda("議題切替検知テスト")
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_dropping_suzuki
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    hold_adv = await backend_main.api_summarize(
+                        mid_adv,
+                        backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                    )
+                draft_adv = json.loads(hold_adv.body.decode("utf-8"))["draft_id"]
+
+                db.advance_agenda(mid_adv)
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_dropping_suzuki
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    retry_adv = await backend_main.api_summarize(
+                        mid_adv,
+                        backend_main.SummarizeRequest(
+                            use_mock=False, force_complete=True, draft_id=draft_adv
+                        ),
+                    )
+                self.assertEqual(retry_adv.status_code, 409)
+                self.assertEqual(db.get_meeting_detail(mid_adv)["meeting"]["status"], "active")
+
+                # 3. 操作なしで時間だけが経過した場合は、同じ draft_id で再生成なしに確定できる
+                t0 = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+                t1 = datetime(2026, 12, 14, 12, 2, 30, tzinfo=timezone.utc)
+                with mock.patch.object(db, "_now_dt", return_value=t0):
+                    mid_time, _, _ = _create_meeting_with_agenda("時間経過のみ確定テスト")
+                    with mock.patch.object(
+                        agents, "_call_ollama_json_with_retry", side_effect=_fake_dropping_suzuki
+                    ), mock.patch.object(
+                        backend_main.audio, "synthesize_voicevox", return_value=None
+                    ):
+                        hold_time = await backend_main.api_summarize(
+                            mid_time,
+                            backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                        )
+                    draft_time = json.loads(hold_time.body.decode("utf-8"))["draft_id"]
+
+                with mock.patch.object(db, "_now_dt", return_value=t1), mock.patch.object(
+                    agents,
+                    "_call_ollama_json_with_retry",
+                    side_effect=AssertionError("再生成されてはいけません"),
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    ok_time = await backend_main.api_summarize(
+                        mid_time,
+                        backend_main.SummarizeRequest(
+                            use_mock=False, force_complete=True, draft_id=draft_time
+                        ),
+                    )
+                self.assertTrue(ok_time["is_summary"])
+                self.assertEqual(db.get_meeting_detail(mid_time)["meeting"]["status"], "completed")
+            finally:
+                sys.modules.pop("backend.main", None)
+
 
 class TestIssue55LongMeetingVerifier(unittest.TestCase):
     def test_verifier_rejects_empty_missing_middle_and_swapped_pairs_and_passes_both_modes(
@@ -4480,6 +4812,96 @@ class TestIssue55LongMeetingVerifier(unittest.TestCase):
 
         self.assertEqual(exit_after_timeout, 1)
         self.assertEqual(mocked_summarizer.call_count, 2)
+
+    def test_verifier_rejects_negated_actions_and_accepts_slash_owner_target_format(
+        self,
+    ) -> None:
+        """検証スクリプトが否定反転を不合格にし、【佐藤/設計】形式と意味不変の正常例を合格にすること（PR#64 ①・②）。"""
+        from tests import verify_long_meeting_summarizer as verifier
+
+        chunked_scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+        markers = chunked_scenario["expected_markers"]
+        valid_chunk_digests = [
+            {"decisions": ["新ポータル名称はミドリポータルに決定"], "action_items": []},
+            {"decisions": ["お問い合わせフォームはメール通知と管理画面一覧で決定"], "action_items": []},
+            {"decisions": ["本番リハーサル・負荷テストを実施することに決定"], "action_items": []},
+        ]
+
+        # 1. 「共有する→共有しない」「提出する→提出しない」はいずれも不合格
+        for neg_actions, expected_seg in (
+            (
+                [
+                    "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "冒頭",
+            ),
+            (
+                [
+                    "【佐藤】トップ画面仕様書を共有（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出しない（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "中盤",
+            ),
+        ):
+            errs = verifier.evaluate_summarizer_output(
+                {
+                    "spoken_closing": "完了",
+                    "next_actions": neg_actions,
+                    "summary_meta": {
+                        "chunked": True,
+                        "chunk_count": 3,
+                        "chunk_digests": valid_chunk_digests,
+                    },
+                },
+                markers,
+                expect_chunked=True,
+            )
+            self.assertTrue(any(expected_seg in e for e in errs))
+
+        # 2. 【佐藤/設計】形式や意味の変わらない正常表現は合格
+        ok_errs = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [
+                    "【佐藤/設計】トップ画面仕様書を共有します（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                    "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
+                ],
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertEqual(ok_errs, [])
+
+        # 3. 2人の担当者（佐藤・鈴木）が混在する誤答は引き続き不合格
+        mixed_errs = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [
+                    "【佐藤/鈴木】トップ画面仕様書を共有（6月10日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("冒頭" in e for e in mixed_errs))
+        self.assertTrue(any("中盤" in e for e in mixed_errs))
 
 
 class TestIssue57ModelsConfigNumericValidation(unittest.TestCase):

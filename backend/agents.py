@@ -242,7 +242,7 @@ def _format_agenda_context(agenda: str, agenda_state: dict[str, Any] | None) -> 
         lines.append(f"{idx}. [{st}] {it.get('title', '')}（{time_info}）{goal_suffix}")
 
     if agenda.strip():
-        lines.append(f"補足メモ: {agenda.strip()}")
+        lines.append(f"補足メモ（会議作成時の当初予定・メモ）: {agenda.strip()}")
     return "\n".join(lines)
 
 
@@ -1785,7 +1785,7 @@ def _condense_digest_blocks_if_needed(
         "あなたは長時間会議の『まとめ統合補助』です。"
         "複数の区間メモを統合し、決定事項・担当・期限・要点を1つも落とさずJSONで整理してください。\n"
         "出力スキーマ:\n"
-        '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限）"],"key_points":["要点"]}'
+        '{"decisions":["決定事項"],"action_items":["【担当者名】作業内容（期限）"],"key_points":["要点"]}'
     )
     batch_header_reserve = 48
     max_batch_body_chars = max_input_chars - len(batch_system) - batch_header_reserve
@@ -1914,13 +1914,38 @@ def _extract_action_owner(text: str) -> str | None:
     return None
 
 
-def _extract_all_action_owners(text: str) -> set[str]:
+_ACTION_NEGATION_RE = re.compile(
+    r"(?:"
+    r"しない|しません|せず|せずに|行わない|行いません|やらない|やりません|"
+    r"実施しない|対応しない|提出しない|共有しない|"
+    r"見送[りるった]|中止|取り[や止]め|キャンセル|廃止|削除|撤回|却下|不要|不可|禁止"
+    r")"
+)
+
+
+def _extract_all_action_owners(
+    text: str,
+    *,
+    known_owners: set[str] | None = None,
+) -> set[str]:
     owners: set[str] = set()
+    known = known_owners or set()
     for m in re.finditer(r"【([^】]{1,24})】", text):
-        for part in re.split(r"[/／・、,，\s]+", m.group(1)):
-            cleaned = _clean_owner_candidate(part)
+        slash_parts = [p.strip() for p in re.split(r"[/／]+", m.group(1)) if p.strip()]
+        if not slash_parts:
+            continue
+        # 先頭セグメントは常に担当者欄（その中の「・」「、」区切りも複数人として抽出）
+        for sub in re.split(r"[・、,，\s]+", slash_parts[0]):
+            cleaned = _clean_owner_candidate(sub)
             if cleaned:
                 owners.add(cleaned)
+        # スラッシュ後半（例: 【佐藤/設計】）は既知担当者または敬称付きの場合のみ担当者として扱う（#47/#55）
+        for extra_part in slash_parts[1:]:
+            for sub in re.split(r"[・、,，\s]+", extra_part):
+                has_honorific = bool(re.search(r"(?:さん|氏|様|殿)$", sub))
+                cleaned = _clean_owner_candidate(sub)
+                if cleaned and (cleaned in known or has_honorific):
+                    owners.add(cleaned)
 
     for m in re.finditer(r"担当(?:者)?\s*[:：はが]\s*([^\s、。/／（()）]{1,16})", text):
         cleaned_raw = re.sub(r"(?:で|が|は|にて)$", "", m.group(1))
@@ -1943,7 +1968,32 @@ def _extract_action_verbs(text: str) -> set[str]:
     return {v for v in _ALL_ACTION_VERBS if v in low}
 
 
-def _verbs_compatible(expected_verbs: set[str], candidate_verbs: set[str]) -> bool:
+def _is_action_negated(text: str, verbs: set[str] | None = None) -> bool:
+    body = re.sub(r"【[^】]*】", " ", text)
+    if _ACTION_NEGATION_RE.search(body):
+        return True
+    target_verbs = verbs if verbs is not None else _extract_action_verbs(body)
+    for verb in target_verbs:
+        if re.search(
+            rf"{re.escape(verb)}(?:は|を|も|が|の)?(?:なし|無し|しない|しません|せず|不要|見送|中止|不可|禁止)",
+            body,
+        ):
+            return True
+    return False
+
+
+def _verbs_compatible(
+    expected_verbs: set[str],
+    candidate_verbs: set[str],
+    *,
+    expected_text: str = "",
+    candidate_text: str = "",
+) -> bool:
+    if expected_text and candidate_text:
+        if _is_action_negated(expected_text, expected_verbs) != _is_action_negated(
+            candidate_text, candidate_verbs
+        ):
+            return False
     if (candidate_verbs & _DESTRUCTIVE_ACTION_VERBS) - expected_verbs:
         return False
     if not expected_verbs:
@@ -2022,15 +2072,17 @@ def _targets_compatible(expected_chunks: list[str], candidate_text: str) -> bool
 
 def _action_line_matches_expected(
     *,
+    expected_text: str = "",
     fa_text: str,
     fa_dates: set[str],
     expected_owner: str | None,
+    known_owners: set[str],
     other_owners: set[str],
     expected_deadlines: set[str],
     expected_chunks: list[str],
     expected_verbs: set[str],
 ) -> bool:
-    line_owners = _extract_all_action_owners(fa_text)
+    line_owners = _extract_all_action_owners(fa_text, known_owners=known_owners)
     if len(line_owners) > 1:
         return False
     if expected_owner:
@@ -2048,7 +2100,12 @@ def _action_line_matches_expected(
         return False
 
     candidate_verbs = _extract_action_verbs(fa_text)
-    if not _verbs_compatible(expected_verbs, candidate_verbs):
+    if not _verbs_compatible(
+        expected_verbs,
+        candidate_verbs,
+        expected_text=expected_text,
+        candidate_text=fa_text,
+    ):
         return False
 
     return True
@@ -2075,10 +2132,13 @@ def _find_suspected_omitted_chunk_actions(
     for chunk_entry in chunk_digests:
         for raw_item in chunk_entry.get("action_items", []):
             if isinstance(raw_item, str) and raw_item.strip():
-                known_owners.update(_extract_all_action_owners(raw_item))
                 single = _extract_action_owner(raw_item)
                 if single:
                     known_owners.add(single)
+    for chunk_entry in chunk_digests:
+        for raw_item in chunk_entry.get("action_items", []):
+            if isinstance(raw_item, str) and raw_item.strip():
+                known_owners.update(_extract_all_action_owners(raw_item, known_owners=known_owners))
 
     for chunk_entry in chunk_digests:
         label = str(chunk_entry.get("label") or f"パート {chunk_entry.get('part', '?')}")
@@ -2101,9 +2161,11 @@ def _find_suspected_omitted_chunk_actions(
             other_owners = {o for o in known_owners if o != owner}
             matched = any(
                 _action_line_matches_expected(
+                    expected_text=action_item,
                     fa_text=pf["text"],
                     fa_dates=pf["dates"],
                     expected_owner=owner,
+                    known_owners=known_owners,
                     other_owners=other_owners,
                     expected_deadlines=deadlines,
                     expected_chunks=target_chunks,
@@ -2170,8 +2232,8 @@ def run_summarizer(
             "あなたは会議の『まとめ役エージェント』として締めのコメントとネクストアクションを作成します。"
             "spoken_closing は音声合成で読み上げるため、記号を使わず3文以内の自然な話し言葉にしてください。"
             "会議の冒頭・中盤・終盤で合意された決定事項・担当・期限を漏らさず next_actions に含めてください。\n"
-            "出力スキーマ:\n"
-            '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当/対象】やること（期限目安）"]}'
+            "出力スキーマ（角括弧内は担当者名のみ、対象は作業本文に含める）:\n"
+            '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当者名】作業内容（期限）"]}'
         )
         agenda_context = _format_agenda_context(agenda, agenda_state)
         board_json = json.dumps(plain, ensure_ascii=False)
@@ -2212,8 +2274,8 @@ def run_summarizer(
                 "あなたは長時間会議の『まとめ抽出エージェント』です。"
                 "割り当てられた区間から、決定事項・アクション（担当と期限）・重要論点を1件も漏らさずJSONで抽出してください。"
                 "該当がない配列は空配列 [] にしてください。\n"
-                "出力スキーマ:\n"
-                '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限目安）"],"key_points":["要点"]}'
+                "出力スキーマ（角括弧内は担当者名のみ、対象は作業本文に含める）:\n"
+                '{"decisions":["決定事項"],"action_items":["【担当者名】作業内容（期限）"],"key_points":["要点"]}'
             )
             prompt_title = title
             prompt_agenda = agenda_context
@@ -2488,7 +2550,7 @@ def build_markdown(
                 f"- {mark} {idx}. {it.get('title', '')}（予定 {alloc}分 / 実績 {actual_label}{status_suffix}{goal_suffix}）"
             )
         if agenda.strip():
-            agenda_lines.append(f"\n補足メモ: {agenda.strip()}")
+            agenda_lines.append(f"\n補足メモ（会議作成時の当初予定・メモ）: {agenda.strip()}")
         agenda_heading = "## アジェンダ・進行実績"
         agenda_body = "\n".join(agenda_lines)
     else:

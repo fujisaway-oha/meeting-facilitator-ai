@@ -155,11 +155,11 @@ docker compose -f compose.yaml -f compose.gpu.yaml -f compose.lan.yaml up -d --b
 ```
 
 3. **ルート証明書の配布・信頼と動作確認**:
-   Caddy の内部 CA ルート証明書を書き出し、参加者の端末（Windows / macOS / iPadOS・iOS / Android）へ信頼済みルート証明書として登録してから `https://<LAN_HOST>` にアクセスします。詳細な端末別の信頼手順とエラー対処は [docs/linux-setup.md](docs/linux-setup.md) を参照してください。
+   Caddy の内部 CA（秘密鍵を含む保存領域は専用ボリューム `caddy_data` に分離されており、`app` コンテナからは参照できません）から公開ルート証明書のみを書き出し、参加者の端末（Windows / macOS / iPadOS・iOS / Android）へ信頼済みルート証明書として登録してから `https://<LAN_HOST>` にアクセスします。詳細な端末別の信頼手順・既存環境からの CA 引き継ぎ手順は [docs/linux-setup.md](docs/linux-setup.md) を参照してください。
 
 ```bash
 docker compose -f compose.yaml -f compose.lan.yaml cp \
-  caddy:/data/caddy/pki/authorities/local/root.crt ./data/caddy-local-root.crt
+  caddy:/data/caddy/pki/authorities/local/root.crt /tmp/caddy-local-root.crt
 ```
 
 また、GB10側のOllamaで標準3モデル（`llama3.1:latest` / `qwen2.5:14b` / `gemma3:12b`）をメモリ常駐させる場合は、Ollamaサービスに以下の環境変数を設定します。

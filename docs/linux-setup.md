@@ -215,19 +215,33 @@ sudo ufw allow from 192.168.10.0/24 to any port 443 proto tcp
 ```
 
 4. **Caddy ルート証明書の書き出しと参加端末への信頼登録**:
-   LAN 内での HTTPS 通信およびブラウザのマイク入力（`getUserMedia`）・WebSocket（`wss://`）・`Secure` Cookie を正常に動作させるため、Caddy が生成した内部 CA のルート証明書を参加端末へ登録します。
+   Caddy の内部 CA 秘密鍵・設定は専用の Docker 名前付きボリューム（`caddy_data` / `caddy_config`）に分離されており、`app` コンテナ（`./data:/app/data`）からは参照できません。LAN 内での HTTPS 通信およびブラウザのマイク入力（`getUserMedia`）・WebSocket（`wss://`）・`Secure` Cookie を正常に動作させるため、公開ルート証明書のみを書き出して参加端末へ登録します。
 
 ```bash
 docker compose -f compose.yaml -f compose.lan.yaml cp \
-  caddy:/data/caddy/pki/authorities/local/root.crt ./data/caddy-local-root.crt
+  caddy:/data/caddy/pki/authorities/local/root.crt /tmp/caddy-local-root.crt
 ```
 
-   書き出した `./data/caddy-local-root.crt` を安全に各端末へ配布し、OS へインストールしてください（`./data/` は `.gitignore` 対象です）。
+   書き出した `/tmp/caddy-local-root.crt` を安全に各端末へ配布し、OS へインストールしてください（`./data/` 配下へ秘密鍵や Caddy データを混在させないでください）。
    * **Windows**: `root.crt` をダブルクリック →「証明書のインストール」→「現在のユーザー（またはローカルコンピューター）」→「証明書をすべて次のストアに配置する」→「信頼されたルート証明機関」を選択して完了。
    * **macOS**: `root.crt` をダブルクリックして「キーチェーンアクセス」へ追加 →「システム」キーチェーン内の `Caddy Local Authority` を開く →「信頼」→「この証明書を使用するとき」を「常に信頼」に変更。
    * **iPadOS / iOS**: ファイルを端末で開いてプロファイルをインストール →「設定」＞「一般」＞「VPNとデバイス管理」でプロファイルを適用 →「設定」＞「一般」＞「情報」＞「証明書信頼設定」でルート証明書を有効化。
    * **Android**: 「設定」＞「セキュリティとプライバシー」＞「暗号化と認証情報」＞「証明書のインストール」＞「CA 証明書」から選択。
    * 登録後、別端末ブラウザで `https://<LAN_HOST>` を開き、証明書警告なしで `.env` のパスコードによりログインでき、マイク録音・音声応答・複数端末間のリアルタイム WebSocket 同期が動作することを確認します。
+
+   > [!TIP]
+   > **既存の `./data/caddy/` 構成から同じ CA を引き継ぐ場合の移行手順**:
+   > 以前の `./data/caddy/data` で発行したルート証明書をそのまま維持したい場合は、停止した状態で以下を実行して `caddy_data` ボリュームへ移行し、旧ディレクトリを削除してください（`caddy` コンテナ再作成後も同じルート証明書で接続できます）。
+   >
+   > ```bash
+   > docker compose -f compose.yaml -f compose.lan.yaml stop caddy
+   > docker compose -f compose.yaml -f compose.lan.yaml run --rm --no-deps \
+   >   -v ./data/caddy/data:/src:ro --entrypoint sh caddy -c "cp -a /src/. /data/"
+   > docker compose -f compose.yaml -f compose.lan.yaml run --rm --no-deps \
+   >   -v ./data/caddy/config:/src:ro --entrypoint sh caddy -c "cp -a /src/. /config/"
+   > rm -rf ./data/caddy
+   > docker compose -f compose.yaml -f compose.lan.yaml up -d caddy
+   > ```
 
 ---
 

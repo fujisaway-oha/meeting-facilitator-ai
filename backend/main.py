@@ -574,7 +574,8 @@ class SummarizerDraftStaleError(RuntimeError):
 
 
 def _meeting_summary_fingerprint(detail: dict[str, Any]) -> tuple[Any, ...]:
-    board_ver = int(detail["meeting"].get("board_version", 0))
+    meeting = detail.get("meeting") or {}
+    board_ver = int(meeting.get("board_version", 0))
     board_snapshot = tuple(
         (
             cat,
@@ -590,9 +591,31 @@ def _meeting_summary_fingerprint(detail: dict[str, Any]) -> tuple[Any, ...]:
         )
         for cat in db.CATEGORIES
     )
+    agenda_items = (detail.get("agenda_state") or {}).get("items") or []
+    agenda_snapshot = tuple(
+        (
+            str(it.get("id", "")),
+            int(it.get("order_index", idx)),
+            str(it.get("title", "")),
+            int(it.get("allocated_minutes", 0)),
+            str(it.get("goal", "")),
+            str(it.get("status", "")),
+            bool(it.get("is_paused", False)),
+            str(it.get("started_at") or ""),
+            str(it.get("ended_at") or ""),
+        )
+        for idx, it in enumerate(agenda_items)
+    )
     utterances = detail.get("utterances", [])
     last_uid = str(utterances[-1].get("id", "")) if utterances else ""
-    return (board_ver, board_snapshot, len(utterances), last_uid)
+    return (
+        board_ver,
+        board_snapshot,
+        str(meeting.get("agenda", "")),
+        agenda_snapshot,
+        len(utterances),
+        last_uid,
+    )
 
 
 async def _build_summarizer_hold_json_response(
