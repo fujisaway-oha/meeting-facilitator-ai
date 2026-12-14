@@ -141,28 +141,93 @@ ollama pull qwen2.5:32b
 
 ---
 
-## 4. アプリのビルド・起動
+## 4. アプリのビルド・起動（ローカル検証 / LAN共同利用）
 
-リポジトリ直下で Docker Compose を起動します（WSL2 上で起動し、Windows 側ブラウザからアクセスする場合も `127.0.0.1:8000` で待ち受ければ Windows の `localhost:8000` から接続できます）。
+公開範囲（`local` / `lan`）と GPU の有無（`compose.gpu.yaml`）は独立して組み合わせて指定できます。
+
+### 4.1 ローカル検証起動（`APP_ENV=local`・既定・`127.0.0.1:8000` 限定）
+
+追加の `.env` 設定なしで起動でき、ホストの `127.0.0.1:8000` のみに公開されます（WSL2 上で起動した場合も Windows 側ブラウザの `http://localhost:8000` から接続できます。別端末から直接アクセスはできません）。
 
 ```bash
 cd ~/projects/meeting-facilitator-ai
-APP_PORT=127.0.0.1:8000 docker compose up --build
+docker compose up --build
 ```
 
 バックグラウンドで起動する場合は `-d` を付けます。
 
 ```bash
-APP_PORT=127.0.0.1:8000 docker compose up -d --build
+docker compose up -d --build
 ```
 
-### 本番 Linux（NVIDIA GPU 搭載機）の場合
+> [!NOTE]
+> `APP_ENV=local` で `APP_SECRET_KEY` を未設定のまま起動すると、起動ごとに安全な乱数鍵が自動生成されます（固定署名鍵は廃止されています）。そのためコンテナを再起動した場合はブラウザで再ログインが必要です。
 
-NVIDIA Container Toolkit を導入済みの環境では、`compose.gpu.yaml` を併用して起動します（Whisper が `large-v3-turbo` / `cuda` になります）。
+### 4.2 本番 Linux / GB10 ローカル起動（NVIDIA GPU・`127.0.0.1:8000` 限定）
+
+NVIDIA Container Toolkit を導入済みの環境で、同一端末（または SSH ポートフォワード経由）のみで利用する場合は `compose.gpu.yaml` のみを併用します（Whisper が `large-v3-turbo` / `cuda` になります）。
 
 ```bash
 docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
 ```
+
+### 4.3 LAN 共同利用起動（`APP_ENV=lan`・Caddy HTTPS 経由・許可 LAN 限定）
+
+複数の参加者が別端末のブラウザから接続する場合は、`compose.lan.yaml` を併用します。`compose.lan.yaml` は `app` コンテナの `APP_ENV` を `lan` に固定し、平文 HTTP ポート（8000）をホストへ公開せず、Caddy による HTTPS（443 番ポート・`tls internal`・`remote_ip` 制限）経由でのみ公開します。
+
+1. **`.env` の作成と秘密値の生成**（秘密値はログや Git リポジトリへ残さないでください）:
+
+```bash
+cd ~/projects/meeting-facilitator-ai
+cp .env.example .env
+chmod 600 .env
+
+# ランダムな APP_SECRET_KEY（32文字以上）を生成（どちらか一方）
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+openssl rand -base64 32
+```
+
+`.env` を編集して以下を設定します（`APP_PASSCODE` と `APP_SECRET_KEY` のどちらか一方でも未設定・空白・既定値・長さ不足の場合はアプリが起動を停止します）。
+
+```dotenv
+APP_PASSCODE=<8文字以上の環境固有パスコード>
+APP_SECRET_KEY=<上記で生成した32文字以上のランダム文字列>
+LAN_HOST=<GB10等のLAN内IPアドレスまたはホスト名（例: 192.168.10.50）>
+LAN_ALLOWED_CIDRS=<許可するLANのCIDR（例: 192.168.10.0/24。未指定時は private_ranges）>
+```
+
+2. **LAN モードで起動**:
+
+```bash
+# GPU あり（GB10 等）の場合
+docker compose -f compose.yaml -f compose.gpu.yaml -f compose.lan.yaml up -d --build
+
+# CPU 環境の場合
+docker compose -f compose.yaml -f compose.lan.yaml up -d --build
+```
+
+3. **ポート公開とファイアウォールの確認**:
+   * `docker compose -f compose.yaml -f compose.lan.yaml ps` で `app` の PORTS が `8000/tcp`（ホスト非公開）であり、`caddy` のみが `443/tcp` を待ち受けていることを確認します。
+   * ホスト側ファイアウォール（`ufw` 等）を有効にしている場合は、許可した LAN サブネットからの TCP 443 のみを許可し、8000 番は外部へ開放しないでください。
+
+```bash
+sudo ufw allow from 192.168.10.0/24 to any port 443 proto tcp
+```
+
+4. **Caddy ルート証明書の書き出しと参加端末への信頼登録**:
+   LAN 内での HTTPS 通信およびブラウザのマイク入力（`getUserMedia`）・WebSocket（`wss://`）・`Secure` Cookie を正常に動作させるため、Caddy が生成した内部 CA のルート証明書を参加端末へ登録します。
+
+```bash
+docker compose -f compose.yaml -f compose.lan.yaml cp \
+  caddy:/data/caddy/pki/authorities/local/root.crt ./data/caddy-local-root.crt
+```
+
+   書き出した `./data/caddy-local-root.crt` を安全に各端末へ配布し、OS へインストールしてください（`./data/` は `.gitignore` 対象です）。
+   * **Windows**: `root.crt` をダブルクリック →「証明書のインストール」→「現在のユーザー（またはローカルコンピューター）」→「証明書をすべて次のストアに配置する」→「信頼されたルート証明機関」を選択して完了。
+   * **macOS**: `root.crt` をダブルクリックして「キーチェーンアクセス」へ追加 →「システム」キーチェーン内の `Caddy Local Authority` を開く →「信頼」→「この証明書を使用するとき」を「常に信頼」に変更。
+   * **iPadOS / iOS**: ファイルを端末で開いてプロファイルをインストール →「設定」＞「一般」＞「VPNとデバイス管理」でプロファイルを適用 →「設定」＞「一般」＞「情報」＞「証明書信頼設定」でルート証明書を有効化。
+   * **Android**: 「設定」＞「セキュリティとプライバシー」＞「暗号化と認証情報」＞「証明書のインストール」＞「CA 証明書」から選択。
+   * 登録後、別端末ブラウザで `https://<LAN_HOST>` を開き、証明書警告なしで `.env` のパスコードによりログインでき、マイク録音・音声応答・複数端末間のリアルタイム WebSocket 同期が動作することを確認します。
 
 ---
 
@@ -209,13 +274,15 @@ Wi-Fi を切断する前に、以下の 3 点がローカルに揃っている�
 * **音声合成（TTS）**: `voicevox` コンテナ（`voicevox/voicevox_engine:cpu-latest`）が自動で起動・連携します。
 * **永続化（SQLite）**: Python 標準ライブラリの `sqlite3` を使用しており、別途 DB 導入は不要です。データは `./data/app.db` に自動保存されます。
 
-### 6.2 確認手順（Windows / Linux ブラウザ）
+### 6.2 確認手順（Windows / Linux / LAN別端末ブラウザ）
 
-1. ブラウザで **`http://localhost:8000`** を開く
-   * **重要**: ブラウザのセキュリティ仕様（Secure Context 要件）により、`getUserMedia`（マイク入力）は `localhost` または HTTPS 環境でのみ動作します。`http://172.x.x.x:8000` 等の平文 IP アクセスではマイクがブロックされるため、`http://localhost:8000` を使用してください。
-2. 初期パスコード **`1234`** でログインする
+1. ブラウザでアクセス URL を開く
+   * **ローカル検証（`APP_ENV=local`）**: **`http://localhost:8000`**（同一 PC 限定）
+   * **LAN 共同利用（`APP_ENV=lan`）**: **`https://<LAN_HOST>`**（セクション 4.3 のルート証明書を登録済みの別端末）
+   * **重要**: ブラウザのセキュリティ仕様（Secure Context 要件）により、`getUserMedia`（マイク入力）は `localhost` または信頼された HTTPS 環境でのみ動作します。`http://172.x.x.x:8000` 等の平文 IP アクセスではマイクがブロックされるため、LAN 共同利用時は必ず Caddy 経由の HTTPS を使用してください。
+2. パスコードでログインする（ローカル検証の既定値は **`1234`**、LAN 共同利用は `.env` で設定した環境固有の `APP_PASSCODE`）
 3. 画面上部のステータスバッジが **`🟢 LLM接続中（自動）`** と **`🟢 VOICEVOX`** になっていることを確認する
-4. 案件・会議を作成して会議画面へ進み、マイクアクセスを許可して音声対話や文字起こし・議事ボード更新が動作することを確認する
+4. 案件・会議を作成して会議画面へ進み、マイクアクセスを許可して音声対話や文字起こし・議事ボード更新（別端末でのリアルタイム WebSocket 同期を含む）が動作することを確認する
 
 ---
 
@@ -223,9 +290,12 @@ Wi-Fi を切断する前に、以下の 3 点がローカルに揃っている�
 
 | 症状 | 主な原因と対処 |
 | :--- | :--- |
+| コンテナ起動時に `SecurityConfigError` で停止する（未定義 `APP_ENV` / 初期値・未設定エラー） | `APP_ENV` は `local` または `lan` のみ有効です。`compose.lan.yaml` 利用時（`APP_ENV=lan`）は、`.env` の `APP_PASSCODE`（8文字以上・初期値不可）と `APP_SECRET_KEY`（32文字以上のランダム文字列）の両方を設定し、`docker compose ... up -d` で再起動してください（秘密値はログへ出力されません）。 |
+| ローカル起動でコンテナ再起動後に再ログインを求められる | `APP_ENV=local` で `APP_SECRET_KEY` 未設定時は起動ごとに安全な乱数鍵を自動生成するため正常な仕様です。再度ログインしてください。 |
+| LAN の別端末でログイン直後に未認証に戻る・WebSocket が切れる | HTTP 接続や自己署名証明書未信頼の状態では `Secure` Cookie が送信されません。セクション 4.3 の手順でルート証明書を端末へ信頼登録し、`https://<LAN_HOST>`（443 番）でアクセスしてください。 |
 | 画面が **`🟡 デモ動作（Ollama未接続）`** または **`🔴 Ollama未接続（接続エラー）`** になる | ホスト側 Ollama が `127.0.0.1:11434` のみ待受になっている可能性があります。セクション 3.1 の `OLLAMA_HOST=0.0.0.0:11434` 設定と `sudo systemctl restart ollama` を確認してください。 |
 | モデルの呼び出しがエラー・タイムアウトする | `ollama list` に `config/models.yaml` の全モデルがあるか確認してください。複数モデル分担時に毎回ロード待ちが発生する場合はセクション 3.1 の `OLLAMA_MAX_LOADED_MODELS` / `OLLAMA_KEEP_ALIVE` を設定してください。CPU 推論で時間がかかる場合は `config/models.yaml` の `request_timeout_sec` を増やしてください。 |
-| 画面右下に「モデル設定の読み込み不備」警告が出る | `config/models.yaml` の欠落・構文エラー・必須項目（`facilitator`/`scribe`/`summarizer` の `model`）不備により既定の `llama3.1:latest` へフォールバックしています。「⚙️ 設定」ドロワーで原因と実際の使用モデルを確認し、`config/models.yaml` を修正してください。 |
+| 画面右下に「モデル設定の読み込み不備」警告が出る | `config/models.yaml` の欠落・構文エラー・必須項目・数値範囲不備により安全な既定値へフォールバックしています。「⚙️ 設定」ドロワーで原因を確認し、`config/models.yaml` を修正してください。 |
 | 画面右下に「Ollamaモデルが未取得です」と警告が出る | `config/models.yaml` で指定したモデルがホスト側 Ollama に `pull` されていません。オンライン環境で該当モデルを `ollama pull <モデル名>` で取得してください。 |
 | オフライン環境で「Whisperモデルが未取得」エラーが出る | Whisper モデルが `./data/whisper_models` に保存されていません。オンライン環境でセクション 5 の `docker compose exec app python -m backend.audio --download` を実行してください。 |
-| マイクボタンが動作しない | ブラウザのURLが `http://localhost:8000`（または HTTPS）になっているか、OS・ブラウザのマイク権限が許可されているか確認してください。 |
+| マイクボタンが動作しない | ブラウザのURLが `http://localhost:8000`（または信頼済み HTTPS）になっているか、OS・ブラウザのマイク権限が許可されているか確認してください。 |

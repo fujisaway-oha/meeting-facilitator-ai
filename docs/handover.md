@@ -84,16 +84,19 @@ git clone https://github.com/fujisaway-oha/meeting-facilitator-ai.git
 cd meeting-facilitator-ai
 git checkout -b feat/your-task
 
-# 2. Docker Compose でビルド＆起動（Mac / 一般PC）
-APP_PORT=127.0.0.1:8000 docker compose up --build
+# 2. Docker Compose でビルド＆起動（Mac / 一般PC / ローカル検証: 127.0.0.1:8000 のみ）
+docker compose up --build
 
-# ※NVIDIA GPU搭載Linux機（GB10等）で起動する場合：
+# ※NVIDIA GPU搭載Linux機（GB10等）でローカル起動する場合：
 # docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+
+# ※LAN共同利用（HTTPS / APP_ENV=lan）で起動する場合（.env に APP_PASSCODE / APP_SECRET_KEY 必須）：
+# docker compose -f compose.yaml -f compose.gpu.yaml -f compose.lan.yaml up -d --build
 ```
 
-1. ブラウザで **`http://localhost:8000`** を開き、初期パスコード **`1234`** でログインします（環境変数 `APP_PASSCODE` で変更可）。
+1. ブラウザで **`http://localhost:8000`**（LAN 共同利用時は **`https://<LAN_HOST>`**）を開き、パスコードでログインします（ローカル検証時の初期値は **`1234`**、署名鍵未設定時は起動ごとに乱数生成されるため再起動時は再ログインが必要）。
 2. ホストPC側で `Ollama` が起動していれば、`host.docker.internal:11434` 経由で自動接続されます（未起動PCでも内蔵デモモードで画面と音声対話を一通り確認できます）。
-3. 標準3モデルの事前取得手順・軽量PC向け設定変更例は [docs/linux-setup.md](linux-setup.md) を参照してください。
+3. 標準3モデルの事前取得手順・軽量PC向け設定変更例・LAN共同利用のHTTPS設定は [docs/linux-setup.md](linux-setup.md) を参照してください。
 
 ---
 
@@ -120,8 +123,9 @@ APP_PORT=127.0.0.1:8000 docker compose up --build
 
 1. **実会議・長時間模擬会議での評価（正確性・応答速度・安定性・操作性）**
    * 実機（Mac mini / GB10 + Ollama 実モデル）で 15〜60 分規模の会議を通し検証し、プロンプトや `config/models.yaml` パラメータ（`temperature` / `num_ctx` / `max_input_chars`）を微調整する
-2. **オープン課題・運用方針の詰め**
-   * 再起動境界（発言保存とジョブ登録、ボード更新と完了記録のトランザクション統合等：#43 追加検証指摘）の堅牢化
-   * LAN共同利用時の初期パスコード・署名鍵の運用ルール決定（#46 保留中）
+2. **認証・環境分離と書記堅牢化（Beta v0.5 → プレリリース対応済み）**
+   * 再起動境界とトランザクション統合（#43）、ボード更新削除の版厳格化（#56, #59）、モデル数値設定検証（#57）、長時間会議まとめ上限＆検証厳格化（#47, #55）を完了
+   * 書記応答を4配列差分スキーマ（`add`/`move`/`update`/`remove`）へ完全統一し旧形式を廃止、最大3回再回答と失敗永続化を実装（#40）
+   * ローカル検証（`APP_ENV=local`・`127.0.0.1` 限定・乱数署名鍵自動生成）と LAN 共同利用（`APP_ENV=lan`・秘密値検証＆起動停止・Caddy HTTPS 経由・`Secure` Cookie）を分離（#46）
 3. **v1.0 リリースに向けたUI・運用整備**
    * 実会議室モニターでの視認性・操作性フィードバックの反映と運用マニュアル整備

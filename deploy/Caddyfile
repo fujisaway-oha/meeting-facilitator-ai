@@ -1,0 +1,22 @@
+{
+	# HTTPポート80の待受・自動リダイレクトを無効化し、HTTPSのみを受け付ける
+	auto_https disable_redirects
+}
+
+https://{$LAN_HOST:localhost}:443 {
+	# Caddy内蔵ローカルCAによるHTTPS証明書（別端末へルート証明書を登録して利用）
+	tls internal
+
+	# 許可されたLAN範囲（既定: プライベートIP範囲）からのみ接続を許可
+	@allowed {
+		remote_ip {$LAN_ALLOWED_CIDRS:private_ranges}
+	}
+
+	handle @allowed {
+		reverse_proxy app:8000
+	}
+
+	handle {
+		respond "Forbidden: LAN access only" 403
+	}
+}

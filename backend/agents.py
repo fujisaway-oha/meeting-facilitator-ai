@@ -13,6 +13,10 @@ class InvalidSummarizerResponseError(RuntimeError):
     """まとめ役LLMの応答が必須項目（spoken_closing / next_actions）を満たさない場合のエラー（#42）。"""
 
 
+class InvalidScribeResponseError(RuntimeError):
+    """書記LLMの応答が必須4配列差分スキーマ（add/move/update/remove）を満たさない場合のエラー（#40）。"""
+
+
 class SummarizerInputLimitExceededError(RuntimeError):
     """分割・圧縮後もまとめ役LLMへの入力文字数が設定上限を超過し、確定を保留すべき場合のエラー（#47）。"""
 
@@ -131,6 +135,7 @@ def _call_ollama_json_with_retry(
     max_retries: int = 2,
     validator: Callable[[Any], Any] | None = None,
     options_override: dict[str, Any] | None = None,
+    retry_feedback_builder: Callable[[Any, Exception], list[dict[str, str]]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     model, temp, timeout, keep_alive = _resolve_agent_params(role, model_override)
     url = f"{config.OLLAMA_BASE_URL}/api/chat"
@@ -138,8 +143,9 @@ def _call_ollama_json_with_retry(
     options: dict[str, Any] = {"temperature": temp}
     if options_override:
         options.update(options_override)
+    attempt_messages = list(messages)
 
-    for _ in range(max_retries + 1):
+    for attempt in range(max_retries + 1):
         started = time.perf_counter()
         payload = {
             "model": model,
@@ -147,7 +153,7 @@ def _call_ollama_json_with_retry(
             "format": "json",
             "keep_alive": keep_alive,
             "options": options,
-            "messages": messages,
+            "messages": attempt_messages,
         }
         req = urllib.request.Request(
             url,
@@ -155,10 +161,13 @@ def _call_ollama_json_with_retry(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        raw_content: Any = None
+        parsed: Any = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as res:
                 raw = json.loads(res.read().decode("utf-8"))
-            parsed = json.loads(raw.get("message", {}).get("content", "{}"))
+            raw_content = raw.get("message", {}).get("content", "{}")
+            parsed = json.loads(raw_content)
             if validator is not None:
                 validator(parsed)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -168,7 +177,12 @@ def _call_ollama_json_with_retry(
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             db.log_agent_run(meeting_id, role, model, elapsed_ms, False)
             last_err = exc
+            if retry_feedback_builder is not None and attempt < max_retries:
+                prev_output = parsed if parsed is not None else raw_content
+                attempt_messages = list(messages) + list(retry_feedback_builder(prev_output, exc))
 
+    if isinstance(last_err, InvalidScribeResponseError):
+        raise InvalidScribeResponseError(f"Ollama ({model}) の書記応答が不正です: {last_err}") from last_err
     raise RuntimeError(f"Ollama ({model}) 呼び出しに失敗しました: {last_err}")
 
 
@@ -704,77 +718,159 @@ def _apply_scribe_delta(
     )
 
 
-def _safe_merge_full_board_fallback(
-    current_board: dict[str, list[dict[str, Any]]],
-    parsed: dict[str, Any],
-    latest_text: str,
-    prev_utterances: list[dict[str, Any]],
-) -> ScribeBoardResult:
-    """LLMが旧来の全量4分類JSONを返した場合でも、無関係な既存項目の分類変更・削除を防ぐ安全マージ。"""
-    entries, _ = _flatten_board_with_ids(current_board)
-    has_change_intent = _has_explicit_board_change_intent(latest_text)
+_SCRIBE_DELTA_KEYS: tuple[str, ...] = ("add", "move", "update", "remove")
 
-    parsed_cats_by_norm: dict[str, set[str]] = {}
-    for cat in db.CATEGORIES:
-        val = parsed.get(cat, [])
-        if isinstance(val, list):
-            for x in val:
-                cleaned = str(x).strip()
-                if cleaned:
-                    parsed_cats_by_norm.setdefault(_norm_board_text(cleaned), set()).add(cat)
 
-    out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
-    existing_norms: set[str] = set()
-    op_mutations: list[dict[str, Any]] = []
-    op_adds: list[dict[str, str]] = []
-    for entry in entries:
-        norm = _norm_board_text(entry["content"])
-        target_cat = entry["category"]
-        proposed_cats = parsed_cats_by_norm.get(norm, set())
-        if target_cat not in proposed_cats and len(proposed_cats) == 1:
-            proposed_cat = next(iter(proposed_cats))
-            if (
-                not entry["is_locked"]
-                and proposed_cat in db.CATEGORIES
-                and proposed_cat != target_cat
-                and has_change_intent
-                and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
-            ):
-                target_cat = proposed_cat
-                op_mutations.append(
-                    {
-                        "op": "move",
-                        "item_id": entry["item_id"],
-                        "item_version": entry["version"],
-                        "from_category": entry["orig_category"],
-                        "orig_content": entry["orig_content"],
-                        "to_category": target_cat,
-                        "new_content": entry["content"],
-                    }
+def _validate_scribe_delta_response(
+    parsed: Any,
+    valid_bids: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """書記LLMの応答が必須4配列差分スキーマ（add/move/update/remove）に厳密準拠しているか検証する（#40）。"""
+    if not isinstance(parsed, dict):
+        raise InvalidScribeResponseError("書記応答が JSON オブジェクトではありません。")
+
+    if any(cat in parsed for cat in db.CATEGORIES):
+        raise InvalidScribeResponseError(
+            "旧形式の4分類全量JSON（decisions/requests/waiting_materials/undecided）は使用できません。"
+            "必ず add/move/update/remove の4配列差分JSONで返してください。"
+        )
+
+    missing_keys = [k for k in _SCRIBE_DELTA_KEYS if k not in parsed]
+    if missing_keys:
+        raise InvalidScribeResponseError(
+            f"必須キー {', '.join(missing_keys)} が不足しています。"
+            "add / move / update / remove の4配列すべてを含めてください。"
+        )
+
+    unknown_keys = [k for k in parsed.keys() if k not in _SCRIBE_DELTA_KEYS]
+    if unknown_keys:
+        raise InvalidScribeResponseError(
+            f"未定義のキー {', '.join(str(k) for k in unknown_keys)} が含まれています。"
+            "add / move / update / remove の4キーのみを使用してください。"
+        )
+
+    for key in _SCRIBE_DELTA_KEYS:
+        if not isinstance(parsed.get(key), list):
+            raise InvalidScribeResponseError(
+                f"'{key}' は配列（list）である必要があります。"
+            )
+
+    validated_adds: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["add"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"add[{idx}] はオブジェクトである必要があります。")
+        raw_cat = item.get("category")
+        if not isinstance(raw_cat, str) or raw_cat.strip() not in db.CATEGORIES:
+            raise InvalidScribeResponseError(
+                f"add[{idx}].category は {' / '.join(db.CATEGORIES)} のいずれかを指定してください。"
+            )
+        raw_content = item.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise InvalidScribeResponseError(
+                f"add[{idx}].content は空でない文字列で指定してください。"
+            )
+        validated_adds.append({"category": raw_cat.strip(), "content": raw_content.strip()})
+
+    validated_moves: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["move"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"move[{idx}] はオブジェクトである必要があります。")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"move[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"move[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        raw_to_cat = item.get("to_category")
+        if not isinstance(raw_to_cat, str) or raw_to_cat.strip() not in db.CATEGORIES:
+            raise InvalidScribeResponseError(
+                f"move[{idx}].to_category は {' / '.join(db.CATEGORIES)} のいずれかを指定してください。"
+            )
+        normalized_move: dict[str, Any] = {
+            "id": bid,
+            "to_category": raw_to_cat.strip(),
+        }
+        if "content" in item and item["content"] is not None:
+            raw_content = item["content"]
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                raise InvalidScribeResponseError(
+                    f"move[{idx}].content を指定する場合は空でない文字列にしてください。"
                 )
-        existing_norms.add(norm)
-        out[target_cat].append(entry["content"])
+            normalized_move["content"] = raw_content.strip()
+        validated_moves.append(normalized_move)
 
-    for cat in db.CATEGORIES:
-        val = parsed.get(cat, [])
-        if not isinstance(val, list):
-            continue
-        for x in val:
-            cleaned = str(x).strip()
-            if not cleaned:
-                continue
-            norm = _norm_board_text(cleaned)
-            if norm in existing_norms:
-                continue
-            if _is_utterance_related_to_item(latest_text, cleaned, prev_utterances):
-                existing_norms.add(norm)
-                out[cat].append(cleaned)
-                op_adds.append({"category": cat, "content": cleaned})
+    validated_updates: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["update"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"update[{idx}] はオブジェクトである必要があります。")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"update[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"update[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        raw_content = item.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise InvalidScribeResponseError(
+                f"update[{idx}].content は空でない文字列で指定してください。"
+            )
+        validated_updates.append({"id": bid, "content": raw_content.strip()})
 
-    return ScribeBoardResult(
-        out,
-        scribe_ops={"removes": [], "mutations": op_mutations, "adds": op_adds},
+    validated_removes: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["remove"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(
+                f"remove[{idx}] は {{\"id\":\"B1\"}} 形式のオブジェクトである必要があります。"
+            )
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"remove[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"remove[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        validated_removes.append({"id": bid})
+
+    return {
+        "add": validated_adds,
+        "move": validated_moves,
+        "update": validated_updates,
+        "remove": validated_removes,
+    }
+
+
+def _build_scribe_retry_feedback(
+    prev_output: Any,
+    exc: Exception,
+    valid_bids: set[str],
+) -> list[dict[str, str]]:
+    if isinstance(prev_output, str):
+        prev_preview = prev_output.strip()[:500]
+    else:
+        try:
+            prev_preview = json.dumps(prev_output, ensure_ascii=False)[:500]
+        except Exception:
+            prev_preview = str(prev_output)[:500]
+    valid_ids_text = ", ".join(sorted(valid_bids)) if valid_bids else "なし（既存項目はありません）"
+    feedback = (
+        f"前回の応答は次の理由で受理できませんでした: {exc}\n"
+        "旧形式（decisions/requests/waiting_materials/undecided の全量JSON）や空オブジェクトは禁止です。\n"
+        f"使用可能な既存項目ID: {valid_ids_text}\n"
+        "必ず次の4配列キーすべてを含むJSONオブジェクトのみで再回答してください（変更なしの場合はすべて空配列）:\n"
+        '{"add":[{"category":"decisions|requests|waiting_materials|undecided","content":"新規追加内容"}],'
+        '"move":[{"id":"B1","to_category":"decisions|requests|waiting_materials|undecided","content":"変更後の文言(省略可)"}],'
+        '"update":[{"id":"B2","content":"更新後の文言"}],'
+        '"remove":[{"id":"B3"}]}'
     )
+    return [
+        {"role": "assistant", "content": prev_preview or "{}"},
+        {"role": "user", "content": feedback},
+    ]
 
 
 def _slice_utterances_before(
@@ -859,7 +955,8 @@ def run_scribe(
     if is_skippable_scribe_utterance(latest_text, latest_speaker):
         return noop_result
 
-    entries, _ = _flatten_board_with_ids(current_board)
+    entries, by_id = _flatten_board_with_ids(current_board)
+    valid_bids = set(by_id.keys())
     if entries:
         board_lines = "\n".join(
             f"- [{e['bid']}] ({e['category']}){' [LOCKED]' if e['is_locked'] else ''} {e['content']}"
@@ -872,13 +969,16 @@ def run_scribe(
         "あなたは対面会議に同席している優秀な『書記エージェント』です。\n"
         "【重要ルール】\n"
         "1. 評価対象は『今回評価する最新発言』の1件だけです。過去のボード項目を勝手に再分類・削除・書き換えしてはいけません。\n"
-        "2. 最新発言が雑談・挨拶・相槌・質問・進行上のやり取りで議事ボードに記録すべき内容を含まない場合は、"
-        '必ず空の差分 {"add":[],"move":[],"update":[],"remove":[]} を返してください。\n'
-        "3. 既存項目（B1, B2...）のカテゴリ移動（move）・文言更新（update）・削除（remove）は、"
+        "2. 出力JSONは必ず add・move・update・remove の4配列キーのみで構成してください。"
+        "旧形式の4分類全量キー（decisions / requests / waiting_materials / undecided）をトップレベルに出力することは禁止です。\n"
+        "3. 最新発言が雑談・挨拶・相槌・質問・進行上のやり取りで議事ボードに記録すべき内容を含まない場合は、"
+        '必ず空の4配列差分 {"add":[],"move":[],"update":[],"remove":[]} を返してください。\n'
+        "4. 既存項目（B1, B2...）のカテゴリ移動（move）・文言更新（update）・削除（remove）は、"
+        "【現在の議事ボード】に存在する有効なIDのみを指定し、"
         "最新発言がその既存項目を直接指して明示的に決定・変更・撤回している場合のみ行ってください。"
         "無関係な最新発言のときに既存項目を move / update / remove することは禁止です。\n"
-        "4. [LOCKED] の項目は変更・移動・削除しないでください。\n\n"
-        "出力スキーマ（JSONのみ）:\n"
+        "5. [LOCKED] の項目は変更・移動・削除しないでください。\n\n"
+        "出力スキーマ（JSONのみ・4キー必須）:\n"
         '{"add":[{"category":"decisions|requests|waiting_materials|undecided","content":"新規追加内容"}],'
         '"move":[{"id":"B1","to_category":"decisions|requests|waiting_materials|undecided","content":"変更後の文言(省略可)"}],'
         '"update":[{"id":"B2","content":"更新後の文言"}],'
@@ -891,6 +991,13 @@ def run_scribe(
         f"【今回評価する最新発言（この1件のみを反映対象にする）】\n"
         f"[{target_utterance.get('seq_no', '')}] {latest_speaker}: {latest_text}"
     )
+
+    def _validate_for_scribe(resp: Any) -> None:
+        _validate_scribe_delta_response(resp, valid_bids)
+
+    def _feedback_for_scribe(prev_resp: Any, exc: Exception) -> list[dict[str, str]]:
+        return _build_scribe_retry_feedback(prev_resp, exc, valid_bids)
+
     parsed, _ = _call_ollama_json_with_retry(
         meeting_id,
         "scribe",
@@ -899,15 +1006,12 @@ def run_scribe(
             {"role": "user", "content": user_prompt},
         ],
         model_override=model_override,
+        max_retries=2,
+        validator=_validate_for_scribe,
+        retry_feedback_builder=_feedback_for_scribe,
     )
-    if not isinstance(parsed, dict):
-        return noop_result
-
-    if any(k in parsed for k in ("add", "move", "update", "remove")):
-        return _apply_scribe_delta(current_board, parsed, latest_text, prev_utterances)
-    if any(cat in parsed for cat in db.CATEGORIES):
-        return _safe_merge_full_board_fallback(current_board, parsed, latest_text, prev_utterances)
-    return noop_result
+    validated_delta = _validate_scribe_delta_response(parsed, valid_bids)
+    return _apply_scribe_delta(current_board, validated_delta, latest_text, prev_utterances)
 
 
 def _build_facilitator_trigger(

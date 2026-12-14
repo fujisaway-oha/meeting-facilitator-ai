@@ -5,11 +5,14 @@ import builtins
 import importlib.util
 import json
 import os
+import secrets
+import subprocess
 import sys
 import tempfile
 import threading
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -449,7 +452,7 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
         self.assertIn("## クライアント要望\n- 字幕付きの紹介動画を入れたい", md)
         self.assertIn("## 素材待ち・支給予定（次回引き継ぎ対象）\n- 社員写真は来週支給予定", md)
 
-        # 2) LLMが旧形式の全量ボードを返して分類を混ぜた場合でも遮断されること
+        # 2) LLMが旧形式の全量ボードを返した場合はInvalidScribeResponseErrorで拒否されること（#40）
         hallucinated_full = {
             "decisions": ["ターゲットは20代〜30代の女性向け", "字幕付きの紹介動画を入れたい"],
             "requests": ["社員写真は来週支給予定"],
@@ -461,16 +464,14 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
             "_call_ollama_json_with_retry",
             return_value=(hallucinated_full, "llama3.1:latest"),
         ):
-            board_after_full = agents.run_scribe(
-                meeting_id="m-14",
-                agenda="Web制作会議",
-                utterances=utterances,
-                current_board=self.initial_board,
-                use_mock=False,
-            )
-        self.assertEqual(board_after_full["requests"], ["字幕付きの紹介動画を入れたい"])
-        self.assertEqual(board_after_full["waiting_materials"], ["社員写真は来週支給予定"])
-        self.assertEqual(board_after_full["undecided"], ["お問い合わせフォームの必須項目"])
+            with self.assertRaises(agents.InvalidScribeResponseError):
+                agents.run_scribe(
+                    meeting_id="m-14",
+                    agenda="Web制作会議",
+                    utterances=utterances,
+                    current_board=self.initial_board,
+                    use_mock=False,
+                )
 
     def test_explicit_decision_and_demonstrative_decision_do_update_target_item(self) -> None:
         utterances_direct = [
@@ -650,7 +651,7 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
             self.assertEqual([it["content"] for it in synced_board["requests"]], ["紹介動画"])
             self.assertEqual([it["content"] for it in synced_board["waiting_materials"]], ["ロゴ案"])
 
-            # 2) 書記モデルが旧形式の「変更なし」を返した場合でも両方が残ること
+            # 2) 書記モデルが旧形式の「変更なし」を返した場合は拒否され、既存ボードがそのまま維持されること（#40）
             detail2 = db.get_meeting_detail(meeting_id)
             no_change_full = {
                 "decisions": ["紹介 動画", "ロゴ案"],
@@ -663,21 +664,28 @@ class TestIssue14ScribeDeltaPreservesUnrelatedItems(unittest.TestCase):
                 "_call_ollama_json_with_retry",
                 return_value=(no_change_full, "llama3.1:latest"),
             ):
-                new_plain_full = agents.run_scribe(
-                    meeting_id=meeting_id,
-                    agenda=detail2["meeting"]["agenda"],
-                    utterances=detail2["utterances"],
-                    current_board=detail2["board"],
-                    use_mock=False,
-                    latest_utterance=utt,
-                )
-            synced_board2 = db.sync_board_from_scribe(meeting_id, new_plain_full)
+                with self.assertRaises(agents.InvalidScribeResponseError):
+                    agents.run_scribe(
+                        meeting_id=meeting_id,
+                        agenda=detail2["meeting"]["agenda"],
+                        utterances=detail2["utterances"],
+                        current_board=detail2["board"],
+                        use_mock=False,
+                        latest_utterance=utt,
+                    )
+            detail_after_reject = db.get_meeting_detail(meeting_id)
             self.assertEqual(
-                {it["content"] for it in synced_board2["decisions"]},
+                {it["content"] for it in detail_after_reject["board"]["decisions"]},
                 {"紹介 動画", "ロゴ案"},
             )
-            self.assertEqual([it["content"] for it in synced_board2["requests"]], ["紹介動画"])
-            self.assertEqual([it["content"] for it in synced_board2["waiting_materials"]], ["ロゴ案"])
+            self.assertEqual(
+                [it["content"] for it in detail_after_reject["board"]["requests"]],
+                ["紹介動画"],
+            )
+            self.assertEqual(
+                [it["content"] for it in detail_after_reject["board"]["waiting_materials"]],
+                ["ロゴ案"],
+            )
 
             # 保存済みMarkdown（complete_meeting_summary 後の summary_markdown）にも両方が残ること
             detail_final = db.get_meeting_detail(meeting_id)
@@ -976,7 +984,7 @@ class TestIssue28ChronologicalScribeContext(unittest.TestCase):
 
         captured_contexts: list[str] = []
 
-        def _fake_ollama(meeting_id, role, messages, model_override=None, max_retries=2):
+        def _fake_ollama(meeting_id, role, messages, model_override=None, max_retries=2, **kwargs):
             captured_contexts.append(messages[1]["content"])
             # モデルが誤って後続のロゴ案(B2)まで決定移動を返しても、後続文脈が除外されているため B2 は拒否され B1 のみ許可される
             return (
@@ -1973,8 +1981,10 @@ class TestIssue40BoardConcurrency(unittest.IsolatedAsyncioTestCase):
                         release.wait(timeout=3.0)
                         return (
                             {
-                                "update": [{"id": "B1", "content": "公開日 16日"}],
                                 "add": [{"category": "decisions", "content": "担当は田中"}],
+                                "move": [],
+                                "update": [{"id": "B1", "content": "公開日 16日"}],
+                                "remove": [],
                             },
                             "qwen2.5:14b",
                         )
@@ -4445,6 +4455,626 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(st_del_ok, 200)
             self.assertEqual(body_del_ok["board"]["decisions"], [])
+        finally:
+            config.FRONTEND_DIST_DIR = orig_dist_dir
+            sys.modules.pop("backend.main", None)
+            sys.modules.pop("backend.auth", None)
+
+
+class _FakeUrllibResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeUrllibResponse:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+
+class TestIssue40StrictScribeDeltaAndRetry(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue40厳格検証案件", "テスト社")
+        self.project_id = project["id"]
+        self.events: list[tuple[str, str, dict]] = []
+
+        async def _capture_broadcast(mid: str, event: str, payload: dict) -> None:
+            self.events.append((mid, event, payload))
+
+        self.coordinator = scribe_queue.MeetingScribeCoordinator(
+            broadcast_fn=_capture_broadcast,
+            debounce_seconds=0.0,
+        )
+
+    async def asyncTearDown(self) -> None:
+        for m in db.list_meetings(self.project_id):
+            await self.coordinator.wait_for_meeting(m["id"], timeout=2.0)
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    async def test_legacy_response_retries_to_valid_delta_and_preserves_manual_operations(
+        self,
+    ) -> None:
+        """旧形式応答後に再試行で有効4配列を受理し、推論中の手動削除・修正保護・保護を維持しつつ新規項目を1回だけ追加する。"""
+        for mode in ("async", "sync"):
+            for manual_action in ("delete", "edit_and_lock", "lock_only"):
+                with self.subTest(mode=mode, manual_action=manual_action):
+                    created = db.create_meeting(
+                        project_id=self.project_id,
+                        title=f"Issue40旧形式再試行-{mode}-{manual_action}",
+                        agenda="公開日確認",
+                        duration_minutes=30,
+                        carry_over=False,
+                    )
+                    mid = created["meeting"]["id"]
+                    board = db.sync_board_from_scribe(
+                        mid,
+                        {
+                            "decisions": ["公開日 15日"],
+                            "requests": [],
+                            "waiting_materials": [],
+                            "undecided": [],
+                        },
+                    )
+                    target_id = board["decisions"][0]["id"]
+                    utt = db.add_utterance(
+                        mid,
+                        "公開日 15日から16日へ変更、担当は田中で決定しました",
+                        "参加者",
+                        "stt",
+                    )
+
+                    started = threading.Event()
+                    release = threading.Event()
+                    seen_requests: list[dict] = []
+
+                    def _fake_urlopen(req, timeout=None):
+                        body = json.loads(req.data.decode("utf-8"))
+                        seen_requests.append(body)
+                        call_idx = len(seen_requests)
+                        if call_idx == 1:
+                            started.set()
+                            release.wait(timeout=3.0)
+                            return _FakeUrllibResponse(
+                                {
+                                    "message": {
+                                        "content": json.dumps(
+                                            {"decisions": ["公開日 16日", "担当は田中"]},
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                }
+                            )
+                        return _FakeUrllibResponse(
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "add": [{"category": "decisions", "content": "担当は田中"}],
+                                            "move": [],
+                                            "update": [{"id": "B1", "content": "公開日 16日"}],
+                                            "remove": [],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            }
+                        )
+
+                    with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+                        if mode == "async":
+                            self.coordinator.enqueue(
+                                meeting_id=mid,
+                                utterance=utt,
+                                model=None,
+                                use_mock=False,
+                            )
+                            task = None
+                        else:
+                            task = asyncio.create_task(
+                                self.coordinator.run_sync_scribe(
+                                    meeting_id=mid,
+                                    utterance=utt,
+                                    model=None,
+                                    use_mock=False,
+                                    broadcast_board=True,
+                                )
+                            )
+
+                        while not started.is_set():
+                            await asyncio.sleep(0.01)
+
+                        if manual_action == "delete":
+                            db.delete_board_item(mid, target_id, expected_version=1)
+                        elif manual_action == "edit_and_lock":
+                            db.upsert_manual_board_item(
+                                mid,
+                                category="decisions",
+                                content="公開日 17日",
+                                item_id=target_id,
+                                is_locked=True,
+                                expected_version=1,
+                            )
+                        else:
+                            db.upsert_manual_board_item(
+                                mid,
+                                category="decisions",
+                                content="公開日 15日",
+                                item_id=target_id,
+                                is_locked=True,
+                                expected_version=1,
+                            )
+
+                        release.set()
+                        if mode == "async":
+                            self.assertTrue(
+                                await self.coordinator.wait_for_meeting(mid, timeout=3.0)
+                            )
+                        else:
+                            assert task is not None
+                            await task
+
+                    # 初回(旧形式) + 再試行1回(有効4配列) = 2回呼び出し、2回目に再回答フィードバック付き
+                    self.assertEqual(len(seen_requests), 2)
+                    retry_feedback = seen_requests[1]["messages"][-1]["content"]
+                    self.assertIn("旧形式", retry_feedback)
+                    self.assertIn("add", retry_feedback)
+                    self.assertIn("B1", retry_feedback)
+
+                    final_decisions = [
+                        it["content"]
+                        for it in db.get_meeting_detail(mid)["board"]["decisions"]
+                    ]
+                    if manual_action == "delete":
+                        self.assertEqual(final_decisions, ["担当は田中"])
+                    elif manual_action == "edit_and_lock":
+                        self.assertEqual(final_decisions, ["公開日 17日", "担当は田中"])
+                    else:
+                        self.assertEqual(final_decisions, ["公開日 15日", "担当は田中"])
+
+    async def test_invalid_responses_max_three_attempts_persist_failure_block_and_recover(
+        self,
+    ) -> None:
+        """不正応答が3回続くとボード無変更で失敗保存・通知・確定保留し、再起動後の再実行成功で確定できる（同期・非同期）。"""
+        bad_payloads = [
+            ("legacy", {"decisions": ["公開日 16日"]}),
+            ("empty_object", {}),
+            (
+                "unknown_id",
+                {"add": [], "move": [], "update": [{"id": "B99", "content": "不正"}], "remove": []},
+            ),
+            (
+                "wrong_type",
+                {"add": "bad", "move": [], "update": [], "remove": []},
+            ),
+        ]
+
+        for mode in ("async", "sync"):
+            for label, bad_payload in bad_payloads:
+                with self.subTest(mode=mode, label=label):
+                    self.events.clear()
+                    created = db.create_meeting(
+                        project_id=self.project_id,
+                        title=f"Issue40失敗永続化-{mode}-{label}",
+                        agenda="公開日確認",
+                        duration_minutes=30,
+                        carry_over=False,
+                    )
+                    mid = created["meeting"]["id"]
+                    db.sync_board_from_scribe(
+                        mid,
+                        {
+                            "decisions": ["公開日 15日"],
+                            "requests": [],
+                            "waiting_materials": [],
+                            "undecided": [],
+                        },
+                    )
+                    utt = db.add_utterance(
+                        mid,
+                        "担当は田中さんに決定しました",
+                        "参加者",
+                        "stt",
+                    )
+
+                    bad_calls = 0
+
+                    def _fake_always_bad(req, timeout=None):
+                        nonlocal bad_calls
+                        bad_calls += 1
+                        return _FakeUrllibResponse(
+                            {"message": {"content": json.dumps(bad_payload, ensure_ascii=False)}}
+                        )
+
+                    with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_always_bad):
+                        if mode == "async":
+                            self.coordinator.enqueue(
+                                meeting_id=mid,
+                                utterance=utt,
+                                model=None,
+                                use_mock=False,
+                            )
+                            self.assertTrue(
+                                await self.coordinator.wait_for_meeting(mid, timeout=3.0)
+                            )
+                        else:
+                            with self.assertRaises(agents.InvalidScribeResponseError):
+                                await self.coordinator.run_sync_scribe(
+                                    meeting_id=mid,
+                                    utterance=utt,
+                                    model=None,
+                                    use_mock=False,
+                                    broadcast_board=True,
+                                )
+
+                    # 初回を含め最大3回で打ち切られ、二重リトライしないこと
+                    self.assertEqual(bad_calls, 3)
+
+                    # ボード内容が変わらず、失敗ジョブが永続化され、scribe.error が通知されていること
+                    detail_failed = db.get_meeting_detail(mid)
+                    self.assertEqual(
+                        [it["content"] for it in detail_failed["board"]["decisions"]],
+                        ["公開日 15日"],
+                    )
+                    summary = db.get_scribe_job_summary(mid)
+                    self.assertEqual(summary["failed_count"], 1)
+                    self.assertTrue(
+                        any(ev_mid == mid and ev_name == "scribe.error" for ev_mid, ev_name, _ in self.events)
+                    )
+
+                    # プロセス再起動を模擬しても未反映失敗を検知し、会議確定が保留されること
+                    restarted = scribe_queue.MeetingScribeCoordinator(debounce_seconds=0.0)
+                    self.assertEqual(restarted.failed_count(mid), 1)
+                    with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_always_bad):
+                        with self.assertRaises(scribe_queue.ScribeNotReadyError) as not_ready:
+                            await restarted.ensure_ready_for_summarize(mid, timeout=2.0)
+                        self.assertEqual(not_ready.exception.reason, "failed")
+                        self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "active")
+
+                    # 再実行時に有効な4配列差分が返れば成功し、会議確定できること
+                    recovery_calls = 0
+
+                    def _fake_recover(req, timeout=None):
+                        nonlocal recovery_calls
+                        recovery_calls += 1
+                        return _FakeUrllibResponse(
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "add": [{"category": "decisions", "content": "担当は田中"}],
+                                            "move": [],
+                                            "update": [],
+                                            "remove": [],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            }
+                        )
+
+                    with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_recover):
+                        await restarted.ensure_ready_for_summarize(mid, timeout=2.0)
+
+                    self.assertEqual(recovery_calls, 1)
+                    self.assertEqual(db.get_scribe_job_summary(mid)["failed_count"], 0)
+                    self.assertEqual(
+                        [it["content"] for it in db.get_meeting_detail(mid)["board"]["decisions"]],
+                        ["公開日 15日", "担当は田中"],
+                    )
+                    db.complete_meeting_summary(mid, "# 議事録\n完了")
+                    self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "completed")
+
+    async def test_valid_empty_four_arrays_completes_without_retry(self) -> None:
+        """正常な空の4配列応答は再試行せず1回で完了すること。"""
+        for mode in ("async", "sync"):
+            with self.subTest(mode=mode):
+                created = db.create_meeting(
+                    project_id=self.project_id,
+                    title=f"Issue40空差分-{mode}",
+                    agenda="雑談スキップ確認",
+                    duration_minutes=30,
+                    carry_over=False,
+                )
+                mid = created["meeting"]["id"]
+                db.sync_board_from_scribe(
+                    mid,
+                    {
+                        "decisions": ["公開日 15日"],
+                        "requests": [],
+                        "waiting_materials": [],
+                        "undecided": [],
+                    },
+                )
+                utt = db.add_utterance(
+                    mid,
+                    "この議題の前提条件について補足意見を述べます",
+                    "参加者",
+                    "stt",
+                )
+
+                calls = 0
+
+                def _fake_empty_delta(req, timeout=None):
+                    nonlocal calls
+                    calls += 1
+                    return _FakeUrllibResponse(
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"add": [], "move": [], "update": [], "remove": []},
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    )
+
+                with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_empty_delta):
+                    if mode == "async":
+                        self.coordinator.enqueue(
+                            meeting_id=mid,
+                            utterance=utt,
+                            model=None,
+                            use_mock=False,
+                        )
+                        self.assertTrue(
+                            await self.coordinator.wait_for_meeting(mid, timeout=2.0)
+                        )
+                    else:
+                        await self.coordinator.run_sync_scribe(
+                            meeting_id=mid,
+                            utterance=utt,
+                            model=None,
+                            use_mock=False,
+                            broadcast_board=False,
+                        )
+
+                self.assertEqual(calls, 1)
+                self.assertEqual(db.get_scribe_job_summary(mid)["failed_count"], 0)
+                self.assertEqual(
+                    [it["content"] for it in db.get_meeting_detail(mid)["board"]["decisions"]],
+                    ["公開日 15日"],
+                )
+
+
+class TestIssue46EnvironmentAndSecurityConfig(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        self._orig_env = config.APP_ENV
+        self._orig_passcode = config.APP_PASSCODE
+        self._orig_secret = config.APP_SECRET_KEY
+        self._orig_auto = config.APP_SECRET_KEY_AUTOGENERATED
+        self._orig_cookie_secure = config.SESSION_COOKIE_SECURE
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        config.APP_ENV = self._orig_env
+        config.APP_PASSCODE = self._orig_passcode
+        config.APP_SECRET_KEY = self._orig_secret
+        config.APP_SECRET_KEY_AUTOGENERATED = self._orig_auto
+        config.SESSION_COOKIE_SECURE = self._orig_cookie_secure
+        self._tmpdir.cleanup()
+
+    async def test_local_mode_defaults_autogenerates_random_secret_and_rejects_unknown_env(self) -> None:
+        cfg_default = config.resolve_security_config({})
+        cfg_local = config.resolve_security_config({"APP_ENV": "local"})
+        self.assertEqual(cfg_default["app_env"], "local")
+        self.assertEqual(cfg_default["passcode"], "1234")
+        self.assertTrue(cfg_default["secret_key_autogenerated"])
+        self.assertFalse(cfg_default["session_cookie_secure"])
+        self.assertGreaterEqual(len(cfg_default["secret_key"]), 32)
+        self.assertNotEqual(cfg_default["secret_key"], "local-meeting-facilitator-dev-secret")
+        self.assertNotEqual(cfg_default["secret_key"], cfg_local["secret_key"])
+
+        for bad_env in ("prod", "staging", "unknown"):
+            with self.assertRaises(config.SecurityConfigError):
+                config.resolve_security_config({"APP_ENV": bad_env})
+
+    async def test_lan_mode_rejects_partial_or_default_credentials_without_leaking_secrets(self) -> None:
+        valid_pass = "Nagaoka!2026"
+        valid_secret = secrets.token_urlsafe(32)
+
+        # パスコードのみ不正
+        for bad_pass in ("", "   ", "1234", "admin", "short7"):
+            with self.assertRaises(config.SecurityConfigError) as exc_ctx:
+                config.resolve_security_config(
+                    {
+                        "APP_ENV": "lan",
+                        "APP_PASSCODE": bad_pass,
+                        "APP_SECRET_KEY": valid_secret,
+                    }
+                )
+            msg = str(exc_ctx.exception)
+            self.assertIn("APP_PASSCODE", msg)
+            self.assertNotIn(valid_secret, msg)
+            if bad_pass.strip():
+                self.assertNotIn(bad_pass, msg)
+
+        # 署名鍵のみ不正
+        for bad_secret in (
+            "",
+            "   ",
+            "local-meeting-facilitator-dev-secret",
+            "change-me-in-production-meeting-ai",
+            "please-change-this-secret-key",
+            "too-short-secret-value-12345",
+            "a" * 40,
+        ):
+            with self.assertRaises(config.SecurityConfigError) as exc_ctx:
+                config.resolve_security_config(
+                    {
+                        "APP_ENV": "lan",
+                        "APP_PASSCODE": valid_pass,
+                        "APP_SECRET_KEY": bad_secret,
+                    }
+                )
+            msg = str(exc_ctx.exception)
+            self.assertIn("APP_SECRET_KEY", msg)
+            self.assertNotIn(valid_pass, msg)
+            if bad_secret.strip():
+                self.assertNotIn(bad_secret, msg)
+
+        # 正常な LAN 設定
+        ok_cfg = config.resolve_security_config(
+            {
+                "APP_ENV": "lan",
+                "APP_PASSCODE": valid_pass,
+                "APP_SECRET_KEY": valid_secret,
+            }
+        )
+        self.assertEqual(ok_cfg["app_env"], "lan")
+        self.assertTrue(ok_cfg["session_cookie_secure"])
+        self.assertFalse(ok_cfg["secret_key_autogenerated"])
+
+    async def test_subprocess_startup_fails_closed_on_invalid_lan_config_without_secret_leak(self) -> None:
+        probe_pass = "ProbePass12"
+        probe_secret = "probe-short-secret-never-log"
+        env = dict(os.environ)
+        env["APP_ENV"] = "lan"
+        env["APP_PASSCODE"] = probe_pass
+        env["APP_SECRET_KEY"] = probe_secret
+        proc = subprocess.run(
+            [sys.executable, "-c", "from backend import config"],
+            cwd=str(config.BASE_DIR),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        self.assertIn("SecurityConfigError", combined)
+        self.assertIn("APP_SECRET_KEY", combined)
+        self.assertNotIn(probe_pass, combined)
+        self.assertNotIn(probe_secret, combined)
+
+    async def test_real_fastapi_cookie_secure_and_auth_me_reflect_app_env(self) -> None:
+        has_real_fastapi = (
+            importlib.util.find_spec("fastapi") is not None
+            and importlib.util.find_spec("pydantic") is not None
+        )
+        if not has_real_fastapi:
+            self.skipTest("fastapi/pydantic not installed in host Python")
+
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        orig_dist_dir = config.FRONTEND_DIST_DIR
+        config.FRONTEND_DIST_DIR = Path(self._tmpdir.name) / "missing_dist"
+        db.init_db()
+
+        sys.modules.pop("backend.main", None)
+        sys.modules.pop("backend.auth", None)
+        from backend import main as real_main
+
+        async def _call_asgi(
+            method: str,
+            path: str,
+            *,
+            raw_body: bytes = b"",
+            headers: list[tuple[bytes, bytes]] | None = None,
+        ) -> tuple[int, dict[str, list[str]], dict]:
+            sent: list[dict] = []
+            req_sent = False
+
+            async def receive() -> dict:
+                nonlocal req_sent
+                if not req_sent:
+                    req_sent = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(msg: dict) -> None:
+                sent.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("utf-8"),
+                "query_string": b"",
+                "headers": headers or [(b"content-type", b"application/json")],
+            }
+            await real_main.app(scope, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            resp_headers: dict[str, list[str]] = {}
+            for k, v in start.get("headers", []):
+                resp_headers.setdefault(k.decode("latin-1").lower(), []).append(
+                    v.decode("latin-1")
+                )
+            body_bytes = b"".join(
+                m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+            )
+            return start["status"], resp_headers, json.loads(body_bytes.decode("utf-8"))
+
+        try:
+            # 1. local モード: Cookie に Secure を付けない
+            config.apply_security_config({"APP_ENV": "local"})
+            st_local, hdr_local, _ = await _call_asgi(
+                "POST",
+                "/api/auth/login",
+                raw_body=json.dumps({"passcode": "1234"}).encode("utf-8"),
+            )
+            self.assertEqual(st_local, 200)
+            cookie_local = "; ".join(hdr_local.get("set-cookie", []))
+            self.assertIn("httponly", cookie_local.lower())
+            self.assertIn("samesite=lax", cookie_local.lower())
+            self.assertNotIn("; secure", cookie_local.lower())
+            cookie_pair_local = cookie_local.split(";", 1)[0].encode("utf-8")
+            st_me_local, _, body_me_local = await _call_asgi(
+                "GET",
+                "/api/auth/me",
+                headers=[(b"cookie", cookie_pair_local)],
+            )
+            self.assertEqual(st_me_local, 200)
+            self.assertTrue(body_me_local["authenticated"])
+            self.assertEqual(body_me_local["app_env"], "local")
+
+            # 2. lan モード: Cookie に Secure を付与し、app_env="lan" を返す
+            lan_pass = "Nagaoka-IT-2026!"
+            lan_secret = secrets.token_urlsafe(32)
+            config.apply_security_config(
+                {"APP_ENV": "lan", "APP_PASSCODE": lan_pass, "APP_SECRET_KEY": lan_secret}
+            )
+            st_lan, hdr_lan, _ = await _call_asgi(
+                "POST",
+                "/api/auth/login",
+                raw_body=json.dumps({"passcode": lan_pass}).encode("utf-8"),
+            )
+            self.assertEqual(st_lan, 200)
+            cookie_lan = "; ".join(hdr_lan.get("set-cookie", []))
+            self.assertIn("httponly", cookie_lan.lower())
+            self.assertIn("samesite=lax", cookie_lan.lower())
+            self.assertIn("secure", cookie_lan.lower())
+            cookie_pair_lan = cookie_lan.split(";", 1)[0].encode("utf-8")
+            st_me_lan, _, body_me_lan = await _call_asgi(
+                "GET",
+                "/api/auth/me",
+                headers=[(b"cookie", cookie_pair_lan)],
+            )
+            self.assertEqual(st_me_lan, 200)
+            self.assertTrue(body_me_lan["authenticated"])
+            self.assertEqual(body_me_lan["app_env"], "lan")
         finally:
             config.FRONTEND_DIST_DIR = orig_dist_dir
             sys.modules.pop("backend.main", None)

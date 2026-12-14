@@ -3817,7 +3817,11 @@ async function boot(): Promise<void> {
   bindEvents();
   focusLoginPasswordInput();
   try {
-    const me = await apiJson<{ authenticated: boolean }>("/api/auth/me");
+    const me = await apiJson<{ authenticated: boolean; app_env?: string }>("/api/auth/me");
+    const passcodeHint = document.getElementById("passcode-hint");
+    if (passcodeHint && me.app_env === "lan") {
+      passcodeHint.textContent = "管理者が設定した共有パスコードを入力してください（LAN共同利用モード）";
+    }
     if (me.authenticated) {
       await enterLobbyView();
     } else {
