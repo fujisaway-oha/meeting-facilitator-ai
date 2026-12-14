@@ -1,3 +1,5 @@
+import { ApiError } from "../api/client.ts";
+
 export interface ScribeStatusInfo {
   pending_count?: number;
   failed_count?: number;
@@ -59,4 +61,105 @@ export function buildScribeRecoveryNotice(
     };
   }
   return null;
+}
+
+export interface SuspectedOmissionItem {
+  chunk_label: string;
+  action_item: string;
+  reason: string;
+}
+
+export interface SummarizeHoldResolution {
+  isOmissionHold: boolean;
+  isInputLimitHold: boolean;
+  suspectedOmissions: SuspectedOmissionItem[];
+  draftNextActions: string[];
+  draftMarkdown: string;
+  toastMessage: string;
+}
+
+export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution {
+  const fallbackMessage =
+    err instanceof Error && err.message ? err.message : "議事録の確定処理に失敗しました。";
+  const status =
+    err instanceof ApiError
+      ? err.status
+      : typeof (err as { status?: unknown } | null)?.status === "number"
+        ? (err as { status: number }).status
+        : undefined;
+  const errorCode =
+    err instanceof ApiError
+      ? err.errorCode
+      : typeof (err as { errorCode?: unknown } | null)?.errorCode === "string"
+        ? (err as { errorCode: string }).errorCode
+        : undefined;
+  const data =
+    err instanceof ApiError
+      ? err.data
+      : ((err as { data?: Record<string, unknown> } | null)?.data ?? {});
+
+  if (status === 409 && errorCode === "summarizer_omission_suspected") {
+    const rawOmissions = Array.isArray(data.suspected_omissions)
+      ? data.suspected_omissions
+      : [];
+    const suspectedOmissions: SuspectedOmissionItem[] = [];
+    for (const item of rawOmissions) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const actionItem = typeof obj.action_item === "string" ? obj.action_item.trim() : "";
+      if (!actionItem) continue;
+      suspectedOmissions.push({
+        chunk_label:
+          typeof obj.chunk_label === "string" && obj.chunk_label.trim()
+            ? obj.chunk_label.trim()
+            : "区間要約",
+        action_item: actionItem,
+        reason:
+          typeof obj.reason === "string" && obj.reason.trim()
+            ? obj.reason.trim()
+            : "最終ネクストアクションで一致を確認できませんでした。",
+      });
+    }
+
+    const rawDraft =
+      data.draft_summary && typeof data.draft_summary === "object"
+        ? (data.draft_summary as Record<string, unknown>)
+        : {};
+    const draftNextActions = Array.isArray(rawDraft.next_actions)
+      ? rawDraft.next_actions
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : [];
+    const draftMarkdown =
+      typeof rawDraft.markdown_report === "string" ? rawDraft.markdown_report : "";
+
+    return {
+      isOmissionHold: true,
+      isInputLimitHold: false,
+      suspectedOmissions,
+      draftNextActions,
+      draftMarkdown,
+      toastMessage: fallbackMessage,
+    };
+  }
+
+  if (status === 409 && errorCode === "summarizer_input_limit_exceeded") {
+    return {
+      isOmissionHold: false,
+      isInputLimitHold: true,
+      suspectedOmissions: [],
+      draftNextActions: [],
+      draftMarkdown: "",
+      toastMessage: fallbackMessage,
+    };
+  }
+
+  return {
+    isOmissionHold: false,
+    isInputLimitHold: false,
+    suspectedOmissions: [],
+    draftNextActions: [],
+    draftMarkdown: "",
+    toastMessage: fallbackMessage,
+  };
 }

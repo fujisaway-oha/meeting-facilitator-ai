@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import importlib.util
 import json
 import os
 import sys
@@ -3555,6 +3556,899 @@ class TestIssue56BoardVersionEnforcement(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(already_del_body["board"]["decisions"], [])
             finally:
                 sys.modules.pop("backend.main", None)
+
+
+class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue47再検証案件", "テスト社")
+        self.project_id = project["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    def _new_meeting(self, title: str) -> str:
+        created = db.create_meeting(
+            project_id=self.project_id,
+            title=title,
+            agenda="1. ポータル仕様 / 2. フォーム設計 / 3. リハーサル",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        return created["meeting"]["id"]
+
+    async def test_oversized_single_utterance_board_item_and_digests_never_exceed_max_input_chars(
+        self,
+    ) -> None:
+        """1発言15,000文字・ボード1項目13,000文字・中間要約6,200文字×3のいずれも送信上限(12,000文字)を超過しない。"""
+        max_limit = 12000
+        limits_cfg = {"num_ctx": 8192, "max_input_chars": max_limit, "chunk_chars": 4500}
+
+        # 1. 1発言が 15,000 文字
+        mid_utt = self._new_meeting("15000文字単一発言試験")
+        sent_lengths_utt: list[int] = []
+
+        def _fake_for_huge_utt(meeting_id, role, messages, **kwargs):
+            total_len = sum(len(m["content"]) for m in messages)
+            sent_lengths_utt.append(total_len)
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                return ({"decisions": ["長文確認"], "action_items": [], "key_points": ["要点"]}, "gemma3:12b")
+            return ({"spoken_closing": "完了しました。", "next_actions": ["【佐藤】仕様確認（6月10日）"]}, "gemma3:12b")
+
+        huge_utterance = [
+            {
+                "id": "u-huge",
+                "seq_no": 1,
+                "speaker": "佐藤",
+                "text": "仕様詳細の検討メモです。" * 1250,  # 15,000 chars
+                "source": "stt",
+            }
+        ]
+        with mock.patch.object(
+            agents, "_resolve_summarizer_limits", return_value=limits_cfg
+        ), mock.patch.object(agents, "_call_ollama_json_with_retry", side_effect=_fake_for_huge_utt):
+            res_utt = agents.run_summarizer(
+                meeting_id=mid_utt,
+                title="長大1発言会議",
+                agenda="仕様確認",
+                utterances=huge_utterance,
+                current_board={"decisions": [], "requests": [], "waiting_materials": [], "undecided": []},
+                use_mock=False,
+            )
+        self.assertTrue(res_utt["summary_meta"]["chunked"])
+        self.assertGreaterEqual(len(sent_lengths_utt), 3)
+        self.assertTrue(all(n <= max_limit for n in sent_lengths_utt), f"exceeded: {sent_lengths_utt}")
+
+        # 2. ボードの1項目が 13,000 文字（発言が空でも分割・制限内送信になること）
+        mid_board = self._new_meeting("13000文字ボード項目試験")
+        sent_lengths_board: list[int] = []
+
+        def _fake_for_huge_board(meeting_id, role, messages, **kwargs):
+            total_len = sum(len(m["content"]) for m in messages)
+            sent_lengths_board.append(total_len)
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                return ({"decisions": ["ボード要点"], "action_items": [], "key_points": ["整理済み"]}, "gemma3:12b")
+            return ({"spoken_closing": "ボードを整理しました。", "next_actions": []}, "gemma3:12b")
+
+        huge_board = {
+            "decisions": [
+                {
+                    "id": "b-huge",
+                    "category": "decisions",
+                    "content": "詳細合意事項の記録。" * 1300,  # 13,000 chars
+                    "is_locked": True,
+                    "carried_over": False,
+                }
+            ],
+            "requests": [],
+            "waiting_materials": [],
+            "undecided": [],
+        }
+        with mock.patch.object(
+            agents, "_resolve_summarizer_limits", return_value=limits_cfg
+        ), mock.patch.object(agents, "_call_ollama_json_with_retry", side_effect=_fake_for_huge_board):
+            res_board = agents.run_summarizer(
+                meeting_id=mid_board,
+                title="長大ボード会議",
+                agenda="合意整理",
+                utterances=[],
+                current_board=huge_board,
+                use_mock=False,
+            )
+        self.assertTrue(res_board["summary_meta"]["chunked"])
+        self.assertGreaterEqual(len(sent_lengths_board), 3)
+        self.assertTrue(all(n <= max_limit for n in sent_lengths_board), f"exceeded: {sent_lengths_board}")
+
+        # 3a. 各区間の中間要約が 6,200 文字の要点を返した場合（統合補助で圧縮されるケース）
+        from tests.verify_long_meeting_summarizer import build_synthetic_long_meeting
+
+        scenario_160 = build_synthetic_long_meeting(total_utterances=160)
+        mid_digest_ok = self._new_meeting("6200文字中間要約圧縮成功試験")
+        sent_lengths_digest_ok: list[int] = []
+
+        def _fake_digest_condensable(meeting_id, role, messages, **kwargs):
+            total_len = sum(len(m["content"]) for m in messages)
+            sent_lengths_digest_ok.append(total_len)
+            user_c = messages[-1]["content"]
+            if "【対象区間】中間要約統合" in user_c:
+                return (
+                    {
+                        "decisions": ["統合決定事項"],
+                        "action_items": [],
+                        "key_points": ["圧縮済み要点"],
+                    },
+                    "gemma3:12b",
+                )
+            if "【対象区間】" in user_c:
+                return (
+                    {
+                        "decisions": ["区間決定"],
+                        "action_items": [],
+                        "key_points": ["要" * 6200],
+                    },
+                    "gemma3:12b",
+                )
+            return ({"spoken_closing": "統合完了しました。", "next_actions": []}, "gemma3:12b")
+
+        with mock.patch.object(
+            agents, "_resolve_summarizer_limits", return_value=limits_cfg
+        ), mock.patch.object(
+            agents, "_call_ollama_json_with_retry", side_effect=_fake_digest_condensable
+        ):
+            res_digest_ok = agents.run_summarizer(
+                meeting_id=mid_digest_ok,
+                title=scenario_160["title"],
+                agenda=scenario_160["agenda"],
+                utterances=scenario_160["utterances"],
+                current_board=scenario_160["board"],
+                use_mock=False,
+            )
+        self.assertTrue(res_digest_ok["summary_meta"]["chunked"])
+        self.assertTrue(
+            all(n <= max_limit for n in sent_lengths_digest_ok),
+            f"exceeded: {sent_lengths_digest_ok}",
+        )
+
+        # 3b. 統合補助も毎回 6,200 文字×2 を返し続けて収まらない場合は、上限超過送信せず確定保留になること
+        mid_digest_hold = self._new_meeting("6200文字中間要約圧縮不能時の確定保留試験")
+        sent_lengths_digest_hold: list[int] = []
+
+        def _fake_digest_unshrinkable(meeting_id, role, messages, **kwargs):
+            total_len = sum(len(m["content"]) for m in messages)
+            sent_lengths_digest_hold.append(total_len)
+            return (
+                {
+                    "decisions": ["区間決定"],
+                    "action_items": [],
+                    "key_points": ["要" * 6200],
+                },
+                "gemma3:12b",
+            )
+
+        with mock.patch.object(
+            agents, "_resolve_summarizer_limits", return_value=limits_cfg
+        ), mock.patch.object(
+            agents, "_call_ollama_json_with_retry", side_effect=_fake_digest_unshrinkable
+        ):
+            with self.assertRaises(agents.SummarizerInputLimitExceededError):
+                agents.run_summarizer(
+                    meeting_id=mid_digest_hold,
+                    title=scenario_160["title"],
+                    agenda=scenario_160["agenda"],
+                    utterances=scenario_160["utterances"],
+                    current_board=scenario_160["board"],
+                    use_mock=False,
+                )
+        self.assertTrue(
+            all(n <= max_limit for n in sent_lengths_digest_hold),
+            f"exceeded: {sent_lengths_digest_hold}",
+        )
+
+    async def test_omitted_chunk_action_holds_meeting_active_with_409_until_force_confirmed(
+        self,
+    ) -> None:
+        """最終統合で鈴木・6月18日が欠落した場合、補完リトライ後も残れば409でactiveのまま確定保留し、確認後に確定できる。"""
+        from tests.verify_long_meeting_summarizer import build_synthetic_long_meeting
+
+        scenario = build_synthetic_long_meeting(total_utterances=160)
+        mid = self._new_meeting("最終統合欠落保留テスト")
+        for u in scenario["utterances"]:
+            db.add_utterance(mid, u["text"], u["speaker"], u["source"])
+        db.sync_board_from_scribe(
+            mid,
+            {
+                "decisions": [it["content"] for it in scenario["board"]["decisions"]],
+                "requests": [],
+                "waiting_materials": [],
+                "undecided": [],
+            },
+        )
+
+        reduce_attempts = 0
+
+        def _fake_ollama_dropping_suzuki(meeting_id, role, messages, **kwargs):
+            nonlocal reduce_attempts
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                decisions: list[str] = []
+                actions: list[str] = []
+                if "ミドリポータル" in user_c:
+                    decisions.append("新ポータル名称はミドリポータルに決定")
+                    actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                if "お問い合わせフォーム" in user_c:
+                    decisions.append("お問い合わせフォームは2系統で決定")
+                    actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                if "負荷テスト" in user_c:
+                    decisions.append("公開前の負荷テスト・本番リハーサル実施を決定")
+                    actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                return (
+                    {"decisions": decisions, "action_items": actions, "key_points": ["確認済み"]},
+                    "gemma3:12b",
+                )
+
+            reduce_attempts += 1
+            # 鈴木・6月18日だけを意図的に欠落させる
+            return (
+                {
+                    "spoken_closing": "本日の会議をまとめます。",
+                    "next_actions": [
+                        "【佐藤】トップ画面仕様書を共有（6月10日）",
+                        "【高橋】検証環境を構築して報告（6月25日）",
+                    ],
+                },
+                "gemma3:12b",
+            )
+
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_ollama_dropping_suzuki
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    hold_res = await backend_main.api_summarize(
+                        mid,
+                        backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                    )
+                    self.assertEqual(hold_res.status_code, 409)
+                    hold_body = json.loads(hold_res.body.decode("utf-8"))
+                    self.assertEqual(hold_body["error_code"], "summarizer_omission_suspected")
+                    self.assertEqual(reduce_attempts, 2)  # 初回統合 + 自動補完リトライ1回
+                    self.assertEqual(len(hold_body["suspected_omissions"]), 1)
+                    self.assertIn("鈴木", hold_body["suspected_omissions"][0]["action_item"])
+                    self.assertIn("6月18日", hold_body["suspected_omissions"][0]["action_item"])
+
+                    # 会議が completed にならず active のまま保留されていること
+                    still_active = db.get_meeting_detail(mid)
+                    self.assertEqual(still_active["meeting"]["status"], "active")
+
+                    # 利用者が確認後に force_complete=True で確定すると、再推論なしで即座に completed になること
+                    calls_before_force = reduce_attempts
+                    done_res = await backend_main.api_summarize(
+                        mid,
+                        backend_main.SummarizeRequest(use_mock=False, force_complete=True),
+                    )
+                    self.assertEqual(reduce_attempts, calls_before_force)
+                    self.assertTrue(done_res["is_summary"])
+                    self.assertIn("利用者確認の上", done_res["summary_meta"]["notice"])
+                    completed_detail = db.get_meeting_detail(mid)
+                    self.assertEqual(completed_detail["meeting"]["status"], "completed")
+            finally:
+                sys.modules.pop("backend.main", None)
+
+
+class TestIssue55LongMeetingVerifier(unittest.TestCase):
+    def test_verifier_rejects_empty_missing_middle_and_swapped_pairs_and_passes_both_modes(
+        self,
+    ) -> None:
+        from tests import verify_long_meeting_summarizer as verifier
+
+        chunked_scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+        markers = chunked_scenario["expected_markers"]
+        valid_chunk_digests = [
+            {"decisions": ["新ポータル名称はミドリポータルに決定"], "action_items": []},
+            {"decisions": ["お問い合わせフォームはメール通知と管理画面一覧で決定"], "action_items": []},
+            {"decisions": ["本番リハーサル・負荷テストを実施することに決定"], "action_items": []},
+        ]
+        valid_actions = [
+            "【佐藤】トップ画面仕様書を共有（6月10日）",
+            "【鈴木】ワイヤーフレームを提出（6月18日）",
+            "【高橋】検証環境を構築して本番リハーサル報告（6月25日）",
+        ]
+        # markdown_report に正解全文が含まれていても生成結果のみで厳格判定されることを確認
+        full_md_with_answers = (
+            "佐藤 6月10日 トップ画面仕様書 ミドリポータル\n"
+            "鈴木 6月18日 ワイヤーフレーム お問い合わせフォーム\n"
+            "高橋 6月25日 検証環境 本番リハーサル"
+        )
+
+        # 1. 空配列 -> 不合格
+        err_empty = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [],
+                "markdown_report": full_md_with_answers,
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(err_empty)
+
+        # 2. 中盤の1件（鈴木・6月18日）欠落 -> 不合格
+        err_missing_mid = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [valid_actions[0], valid_actions[2]],
+                "markdown_report": full_md_with_answers,
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("中盤" in e for e in err_missing_mid))
+
+        # 3. 担当と期限の入れ替わり（佐藤=6月18日, 鈴木=6月10日） -> 不合格
+        err_swapped = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [
+                    "【佐藤】トップ画面仕様書を共有（6月18日）",
+                    "【鈴木】ワイヤーフレームを提出（6月10日）",
+                    valid_actions[2],
+                ],
+                "markdown_report": full_md_with_answers,
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("冒頭" in e for e in err_swapped))
+        self.assertTrue(any("中盤" in e for e in err_swapped))
+
+        # 4. 区間要約の決定事項欠落 -> 不合格
+        err_missing_dec = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": valid_actions,
+                "markdown_report": full_md_with_answers,
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": [valid_chunk_digests[0], valid_chunk_digests[2]],
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("決定事項欠落" in e for e in err_missing_dec))
+
+        # 5. main() で next_actions: [] を返した場合は終了コード 1（不合格）になること
+        with mock.patch.object(
+            agents, "check_ollama", return_value={"connected": True, "models": ["gemma3:12b"]}
+        ), mock.patch.object(
+            agents,
+            "_call_ollama_json_with_retry",
+            return_value=({"spoken_closing": "完了", "next_actions": []}, "gemma3:12b"),
+        ):
+            self.assertEqual(verifier.main(), 1)
+
+        # 6. main() が一括(chunked=False)・分割(chunked=True, chunk_count>=2)の両ケースを実行し正しい応答で合格(0)すること
+        observed_metas: list[dict] = []
+
+        def _fake_valid_ollama(meeting_id, role, messages, **kwargs):
+            user_c = messages[-1]["content"]
+            if "【対象区間】" in user_c:
+                decs: list[str] = []
+                acts: list[str] = []
+                if "ミドリポータル" in user_c:
+                    decs.append("ミドリポータルに決定")
+                    acts.append(valid_actions[0])
+                if "お問い合わせフォーム" in user_c:
+                    decs.append("お問い合わせフォーム2系統に決定")
+                    acts.append(valid_actions[1])
+                if "負荷テスト" in user_c:
+                    decs.append("本番リハーサル実施に決定")
+                    acts.append(valid_actions[2])
+                return (
+                    {"decisions": decs, "action_items": acts, "key_points": ["要点"]},
+                    "gemma3:12b",
+                )
+            return (
+                {"spoken_closing": "すべて整理しました。", "next_actions": valid_actions},
+                "gemma3:12b",
+            )
+
+        orig_eval = verifier.evaluate_summarizer_output
+
+        def _spy_eval(res, expected_markers, *, expect_chunked):
+            observed_metas.append(dict(res.get("summary_meta") or {}))
+            return orig_eval(res, expected_markers, expect_chunked=expect_chunked)
+
+        with mock.patch.object(
+            agents, "check_ollama", return_value={"connected": True, "models": ["gemma3:12b"]}
+        ), mock.patch.object(
+            agents, "_call_ollama_json_with_retry", side_effect=_fake_valid_ollama
+        ), mock.patch.object(
+            verifier, "evaluate_summarizer_output", side_effect=_spy_eval
+        ):
+            exit_code = verifier.main()
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(observed_metas), 2)
+        self.assertFalse(observed_metas[0]["chunked"])
+        self.assertEqual(observed_metas[0]["chunk_count"], 1)
+        self.assertTrue(observed_metas[1]["chunked"])
+        self.assertGreaterEqual(observed_metas[1]["chunk_count"], 2)
+
+
+class TestIssue57ModelsConfigNumericValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        if config.yaml is None:
+            self.skipTest("PyYAML is not installed")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_config_path = config.CONFIG_PATH
+        self._orig_warn_key = config._LAST_CONFIG_WARNING_KEY
+        config._LAST_CONFIG_WARNING_KEY = None
+
+    def tearDown(self) -> None:
+        config.CONFIG_PATH = self._orig_config_path
+        config._LAST_CONFIG_WARNING_KEY = self._orig_warn_key
+        self._tmpdir.cleanup()
+
+    def _load_base_models_yaml(self) -> dict:
+        base_path = config.BASE_DIR / "config" / "models.yaml"
+        return config.yaml.safe_load(base_path.read_text(encoding="utf-8"))
+
+    def _write_temp_yaml(self, name: str, data: dict) -> Path:
+        path = Path(self._tmpdir.name) / name
+        path.write_text(
+            config.yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        config.CONFIG_PATH = path
+        config._LAST_CONFIG_WARNING_KEY = None
+        return path
+
+    def test_invalid_timeout_and_temperature_fallback_safely_without_runtime_exception(self) -> None:
+        # 1. ollama.request_timeout_sec: bad
+        cfg_bad_timeout = self._load_base_models_yaml()
+        cfg_bad_timeout["ollama"]["request_timeout_sec"] = "bad"
+        self._write_temp_yaml("bad_timeout.yaml", cfg_bad_timeout)
+
+        loaded, status = config.load_models_config_with_status()
+        self.assertFalse(status["ok"])
+        self.assertTrue(status["used_fallback"])
+        self.assertEqual(status["fallback_roles"], [])
+        self.assertEqual(status["fallback_params"], {"ollama.request_timeout_sec": 90})
+        self.assertTrue(
+            any("ollama.request_timeout_sec" in e and "90" in e for e in status["errors"])
+        )
+        self.assertEqual(loaded["ollama"]["request_timeout_sec"], 90)
+
+        model, temp, timeout, keep_alive = agents._resolve_agent_params("scribe")
+        self.assertEqual(model, "qwen2.5:14b")
+        self.assertEqual(temp, 0.1)
+        self.assertEqual(timeout, 90)
+        self.assertEqual(keep_alive, -1)
+
+        checked = agents.check_configured_models(
+            ["llama3.1:latest", "qwen2.5:14b", "gemma3:12b"],
+            ollama_connected=True,
+        )
+        self.assertFalse(checked["roles"]["scribe"]["using_default"])
+        self.assertEqual(checked["roles"]["scribe"]["model"], "qwen2.5:14b")
+
+        # 2. agents.scribe.temperature: invalid
+        cfg_bad_temp = self._load_base_models_yaml()
+        cfg_bad_temp["agents"]["scribe"]["temperature"] = "invalid"
+        self._write_temp_yaml("bad_temp.yaml", cfg_bad_temp)
+
+        loaded_t, status_t = config.load_models_config_with_status()
+        self.assertFalse(status_t["ok"])
+        self.assertTrue(status_t["used_fallback"])
+        self.assertEqual(status_t["fallback_roles"], [])
+        self.assertEqual(status_t["fallback_params"], {"agents.scribe.temperature": 0.1})
+        self.assertTrue(
+            any("agents.scribe.temperature" in e and "0.1" in e for e in status_t["errors"])
+        )
+        self.assertEqual(loaded_t["agents"]["scribe"]["temperature"], 0.1)
+
+        model_t, temp_t, timeout_t, keep_alive_t = agents._resolve_agent_params("scribe")
+        self.assertEqual(model_t, "qwen2.5:14b")
+        self.assertEqual(temp_t, 0.1)
+        self.assertEqual(timeout_t, 90)
+        self.assertEqual(keep_alive_t, -1)
+
+    def test_numeric_boundary_values_valid_and_invalid(self) -> None:
+        # 有効な境界値（keep_alive=-1/0, timeout=1/86400, temp=0/2.0 等）
+        valid_cases = [
+            {
+                "ollama": {"request_timeout_sec": 1, "keep_alive": -1},
+                "facilitator": {"temperature": 0, "cooldown_sec": 0, "silence_wait_ms": 0},
+                "summarizer": {"temperature": 2.0, "num_ctx": 512, "max_input_chars": 500, "chunk_chars": 300},
+            },
+            {
+                "ollama": {"request_timeout_sec": 86400, "keep_alive": 0},
+                "facilitator": {"temperature": 2.0, "cooldown_sec": 86400, "silence_wait_ms": 600000},
+                "summarizer": {"temperature": 0.0, "num_ctx": 1048576, "max_input_chars": 2000000, "chunk_chars": 2000000},
+            },
+        ]
+        for idx, case in enumerate(valid_cases):
+            data = self._load_base_models_yaml()
+            data["ollama"].update(case["ollama"])
+            data["agents"]["facilitator"].update(case["facilitator"])
+            data["agents"]["summarizer"].update(case["summarizer"])
+            self._write_temp_yaml(f"valid_boundary_{idx}.yaml", data)
+
+            _, status = config.load_models_config_with_status()
+            self.assertTrue(status["ok"], msg=f"case {idx} errors={status['errors']}")
+            self.assertFalse(status["used_fallback"])
+            self.assertEqual(status["fallback_params"], {})
+
+            _, fac_temp, timeout, keep_alive = agents._resolve_agent_params("facilitator")
+            self.assertEqual(timeout, case["ollama"]["request_timeout_sec"])
+            self.assertEqual(keep_alive, case["ollama"]["keep_alive"])
+            self.assertEqual(fac_temp, float(case["facilitator"]["temperature"]))
+            limits = agents._resolve_summarizer_limits()
+            self.assertEqual(limits["num_ctx"], case["summarizer"]["num_ctx"])
+            self.assertEqual(limits["max_input_chars"], case["summarizer"]["max_input_chars"])
+            self.assertEqual(limits["chunk_chars"], case["summarizer"]["chunk_chars"])
+
+        # 不正な境界値（既定値へフォールバックし、推論パラメータ取得で例外が出ない）
+        invalid_cases = [
+            ("ollama", "keep_alive", -2, -1),
+            ("ollama", "keep_alive", "5m", -1),
+            ("ollama", "keep_alive", False, -1),
+            ("ollama", "request_timeout_sec", 0, 90),
+            ("ollama", "request_timeout_sec", True, 90),
+            ("ollama", "request_timeout_sec", 1.5, 90),
+            ("agents.facilitator", "temperature", -0.1, 0.4),
+            ("agents.facilitator", "temperature", 2.1, 0.4),
+            ("agents.facilitator", "temperature", True, 0.4),
+            ("agents.facilitator", "temperature", None, 0.4),
+            ("agents.facilitator", "cooldown_sec", -1, 300),
+            ("agents.facilitator", "silence_wait_ms", "fast", 2500),
+            ("agents.summarizer", "num_ctx", 511, 8192),
+            ("agents.summarizer", "num_ctx", "8192", 8192),
+            ("agents.summarizer", "max_input_chars", 499, 12000),
+            ("agents.summarizer", "chunk_chars", 299, 4500),
+        ]
+        for idx, (section, key, bad_val, expected_default) in enumerate(invalid_cases):
+            data = self._load_base_models_yaml()
+            if section == "ollama":
+                data["ollama"][key] = bad_val
+                full_key = f"ollama.{key}"
+            else:
+                role = section.split(".", 1)[1]
+                data["agents"][role][key] = bad_val
+                full_key = f"agents.{role}.{key}"
+
+            self._write_temp_yaml(f"invalid_boundary_{idx}.yaml", data)
+            loaded, status = config.load_models_config_with_status()
+            self.assertFalse(status["ok"], msg=f"{full_key}={bad_val!r} should fail")
+            self.assertTrue(status["used_fallback"])
+            self.assertEqual(status["fallback_params"].get(full_key), expected_default)
+            self.assertTrue(any(full_key in e for e in status["errors"]))
+
+            # どのケースでも推論パラメータ取得で ValueError / TypeError が出ないこと
+            for role in ("facilitator", "scribe", "summarizer"):
+                model, temp, timeout, keep_alive = agents._resolve_agent_params(role)
+                self.assertTrue(model)
+                self.assertIsInstance(temp, float)
+                self.assertIsInstance(timeout, int)
+                self.assertIsInstance(keep_alive, int)
+            limits = agents._resolve_summarizer_limits()
+            self.assertGreaterEqual(limits["num_ctx"], 512)
+            self.assertGreaterEqual(limits["max_input_chars"], 500)
+            self.assertGreaterEqual(limits["chunk_chars"], 300)
+            if section == "ollama":
+                self.assertEqual(loaded["ollama"][key], expected_default)
+            else:
+                role = section.split(".", 1)[1]
+                self.assertEqual(loaded["agents"][role][key], expected_default)
+
+
+class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue59検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="Issue59会議",
+            agenda="版型厳格化検証",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    async def test_db_and_endpoint_handlers_reject_non_positive_or_non_int_expected_version(self) -> None:
+        db.upsert_manual_board_item(
+            self.meeting_id,
+            category="decisions",
+            content="公開日は15日",
+            is_locked=True,
+            expected_version=None,
+        )
+        item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+        self.assertEqual(item["version"], 1)
+
+        invalid_values = [True, False, 1.0, 1.5, "1", "true", "false", 0, -1]
+        for bad in invalid_values:
+            with self.assertRaises(ValueError):
+                db.upsert_manual_board_item(
+                    self.meeting_id,
+                    category="decisions",
+                    content="不正更新",
+                    item_id=item["id"],
+                    expected_version=bad,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                db.delete_board_item(
+                    self.meeting_id,
+                    item["id"],
+                    expected_version=bad,  # type: ignore[arg-type]
+                )
+
+        stubs = _build_fastapi_stubs_for_main_tests()
+        patch_ctx = mock.patch.dict(sys.modules, stubs)
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            sys.modules.pop("backend.auth", None)
+            from backend import main as backend_main
+
+            try:
+                for bad in invalid_values:
+                    with self.assertRaises(backend_main.HTTPException) as patch_exc:
+                        await backend_main.api_patch_board_item(
+                            self.meeting_id,
+                            backend_main.BoardItemPatchRequest(
+                                item_id=item["id"],
+                                category="decisions",
+                                content="公開日は17日",
+                                is_locked=True,
+                                expected_version=bad,
+                            ),
+                        )
+                    self.assertEqual(patch_exc.exception.status_code, 400)
+
+                invalid_delete_values = [
+                    True,
+                    False,
+                    1.0,
+                    1.5,
+                    "1.0",
+                    "1.5",
+                    "true",
+                    "false",
+                    "0",
+                    "-1",
+                    0,
+                    -1,
+                ]
+                for bad_del in invalid_delete_values:
+                    with self.assertRaises(backend_main.HTTPException) as del_exc:
+                        await backend_main.api_delete_board_item(
+                            self.meeting_id,
+                            item["id"],
+                            expected_version=bad_del,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(del_exc.exception.status_code, 400)
+
+                current = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+                self.assertEqual(current["content"], "公開日は15日")
+                self.assertEqual(current["version"], 1)
+            finally:
+                sys.modules.pop("backend.main", None)
+                sys.modules.pop("backend.auth", None)
+
+    async def test_real_fastapi_http_patch_and_delete_expected_version_validation(self) -> None:
+        has_real_fastapi = (
+            importlib.util.find_spec("fastapi") is not None
+            and importlib.util.find_spec("pydantic") is not None
+        )
+        if not has_real_fastapi:
+            self.skipTest("fastapi/pydantic not installed in host Python")
+
+        orig_dist_dir = config.FRONTEND_DIST_DIR
+        config.FRONTEND_DIST_DIR = Path(self._tmpdir.name) / "missing_dist"
+        sys.modules.pop("backend.main", None)
+        sys.modules.pop("backend.auth", None)
+
+        from backend import auth as real_auth, main as real_main
+
+        try:
+            token = real_auth.create_session_token()
+            cookie_hdr = (
+                b"cookie",
+                f"{real_auth.COOKIE_NAME}={token}".encode("utf-8"),
+            )
+
+            async def _call_asgi(
+                method: str,
+                path: str,
+                *,
+                query: str = "",
+                raw_body: bytes = b"",
+            ) -> tuple[int, dict]:
+                sent: list[dict] = []
+                req_sent = False
+
+                async def receive() -> dict:
+                    nonlocal req_sent
+                    if not req_sent:
+                        req_sent = True
+                        return {"type": "http.request", "body": raw_body, "more_body": False}
+                    return {"type": "http.disconnect"}
+
+                async def send(msg: dict) -> None:
+                    sent.append(msg)
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("utf-8"),
+                    "query_string": query.encode("utf-8"),
+                    "headers": [
+                        cookie_hdr,
+                        (b"content-type", b"application/json"),
+                    ],
+                }
+                await real_main.app(scope, receive, send)
+                status = next(
+                    m["status"] for m in sent if m["type"] == "http.response.start"
+                )
+                body_bytes = b"".join(
+                    m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+                )
+                return status, json.loads(body_bytes.decode("utf-8"))
+
+            patch_path = f"/api/meetings/{self.meeting_id}/board-items"
+
+            # 1. 新規追加は expected_version 省略で登録でき、version=1
+            st_add, body_add = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "category": "decisions",
+                        "content": "公開日は15日",
+                        "is_locked": True,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_add, 200)
+            item = body_add["board"]["decisions"][0]
+            item_id = item["id"]
+            self.assertEqual(item["version"], 1)
+
+            # 2. 既存項目更新で true / false / 小数 / 数値文字列 / 0 / 負数 を拒否し内容・版を維持
+            for bad_raw in ("true", "false", "1.0", "1.5", '"1"', "0", "-1"):
+                payload = (
+                    f'{{"item_id": {json.dumps(item_id)}, '
+                    f'"category": "decisions", '
+                    f'"content": "公開日は17日", '
+                    f'"is_locked": true, '
+                    f'"expected_version": {bad_raw}}}'
+                ).encode("utf-8")
+                st_bad, _ = await _call_asgi("PATCH", patch_path, raw_body=payload)
+                self.assertEqual(st_bad, 400, msg=f"expected_version={bad_raw} should be 400")
+                cur_item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+                self.assertEqual(cur_item["content"], "公開日は15日")
+                self.assertEqual(cur_item["version"], 1)
+
+            # 3. 最新版 1 の更新は成功し version=2 になる
+            st_ok, body_ok = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "item_id": item_id,
+                        "category": "decisions",
+                        "content": "公開日は17日",
+                        "is_locked": True,
+                        "expected_version": 1,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(body_ok["board"]["decisions"][0]["content"], "公開日は17日")
+            self.assertEqual(body_ok["board"]["decisions"][0]["version"], 2)
+
+            # 4. 古い版 1 の再更新は従来どおり HTTP 409
+            st_stale, body_stale = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "item_id": item_id,
+                        "category": "decisions",
+                        "content": "公開日は18日",
+                        "is_locked": True,
+                        "expected_version": 1,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_stale, 409)
+            self.assertEqual(body_stale["error_code"], "board_item_version_conflict")
+
+            # 5. DELETE のクエリパラメータも真偽値・小数等を拒否し、最新版 2 では成功する
+            del_path = f"/api/meetings/{self.meeting_id}/board-items/{item_id}"
+            for bad_q in (
+                "expected_version=true",
+                "expected_version=false",
+                "expected_version=1.0",
+                "expected_version=1.5",
+                "expected_version=0",
+            ):
+                st_del_bad, _ = await _call_asgi("DELETE", del_path, query=bad_q)
+                self.assertEqual(st_del_bad, 400, msg=f"{bad_q} should be 400")
+                self.assertEqual(
+                    len(db.get_meeting_detail(self.meeting_id)["board"]["decisions"]),
+                    1,
+                )
+
+            st_del_ok, body_del_ok = await _call_asgi(
+                "DELETE", del_path, query="expected_version=2"
+            )
+            self.assertEqual(st_del_ok, 200)
+            self.assertEqual(body_del_ok["board"]["decisions"], [])
+        finally:
+            config.FRONTEND_DIST_DIR = orig_dist_dir
+            sys.modules.pop("backend.main", None)
+            sys.modules.pop("backend.auth", None)
 
 
 if __name__ == "__main__":

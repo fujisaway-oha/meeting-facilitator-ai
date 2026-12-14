@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ApiError } from "../src/api/client.ts";
 import {
   buildScribeRecoveryNotice,
   extractSummaryNotice,
   resolveReportNextActions,
+  resolveSummarizeHoldError,
 } from "../src/session/summaryPresentation.ts";
 
 test("resolveReportNextActions preserves explicit empty array instead of falling back", () => {
@@ -51,4 +53,51 @@ test("extractSummaryNotice returns chunked summarizer notice only when present",
   );
   assert.equal(extractSummaryNotice({ strategy: "single_pass", chunked: false, notice: null }), null);
   assert.equal(extractSummaryNotice(undefined), null);
+});
+
+test("resolveSummarizeHoldError extracts suspected omissions and draft actions on 409 hold", () => {
+  const omissionErr = new ApiError(
+    "区間要約で検出したアクションが最終ネクストアクションで確認できませんでした。",
+    409,
+    "summarizer_omission_suspected",
+    {
+      detail: "区間要約で検出したアクションが最終ネクストアクションで確認できませんでした。",
+      error_code: "summarizer_omission_suspected",
+      suspected_omissions: [
+        {
+          chunk_label: "パート 2/3（発言 55〜108）",
+          action_item: "【鈴木】ワイヤーフレームを提出（6月18日）",
+          reason: "担当「鈴木」・期限「6月18日」が確認できませんでした。",
+        },
+      ],
+      draft_summary: {
+        spoken_closing: "まとめます。",
+        next_actions: ["【佐藤】トップ画面仕様書を共有（6月10日）"],
+        markdown_report: "# 議事録",
+      },
+    },
+  );
+  const res = resolveSummarizeHoldError(omissionErr);
+  assert.equal(res.isOmissionHold, true);
+  assert.equal(res.isInputLimitHold, false);
+  assert.equal(res.suspectedOmissions.length, 1);
+  assert.equal(res.suspectedOmissions[0].action_item, "【鈴木】ワイヤーフレームを提出（6月18日）");
+  assert.deepEqual(res.draftNextActions, ["【佐藤】トップ画面仕様書を共有（6月10日）"]);
+  assert.equal(res.draftMarkdown, "# 議事録");
+
+  const limitErr = new ApiError(
+    "まとめ役への送信文字数が上限を超過しました。",
+    409,
+    "summarizer_input_limit_exceeded",
+    { error_code: "summarizer_input_limit_exceeded" },
+  );
+  const resLimit = resolveSummarizeHoldError(limitErr);
+  assert.equal(resLimit.isOmissionHold, false);
+  assert.equal(resLimit.isInputLimitHold, true);
+
+  const genericErr = new Error("Ollama 502");
+  const resGeneric = resolveSummarizeHoldError(genericErr);
+  assert.equal(resGeneric.isOmissionHold, false);
+  assert.equal(resGeneric.isInputLimitHold, false);
+  assert.equal(resGeneric.toastMessage, "Ollama 502");
 });

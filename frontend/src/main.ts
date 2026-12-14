@@ -44,8 +44,10 @@ import {
   buildScribeRecoveryNotice,
   extractSummaryNotice,
   resolveReportNextActions,
+  resolveSummarizeHoldError,
   type ScribeStatusInfo,
   type SummaryMetaInfo,
+  type SuspectedOmissionItem,
 } from "./session/summaryPresentation";
 import {
   ContinuousListeningController,
@@ -523,6 +525,7 @@ function applyMeetingEditableState(): void {
     "liveAddBoardBtn",
     "submitBoardItemBtn",
     "confirmDeleteBoardConflictBtn",
+    "confirmForceSummarizeBtn",
     "agendaStartBtn",
     "agendaPauseBtn",
     "agendaExtendBtn",
@@ -2301,6 +2304,7 @@ function closeMeetingDialogs(): void {
     "agendaDrawer",
     "leaveMeetingDialog",
     "deleteBoardConflictDialog",
+    "summarizeOmissionDialog",
   ];
   for (const id of dialogIds) {
     const dlg = document.getElementById(id) as HTMLDialogElement | null;
@@ -3523,7 +3527,43 @@ function bindEvents(): void {
 
   $<HTMLButtonElement>("timeCheckBtn").addEventListener("click", () => triggerFacilitate(""));
 
-  $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
+  const openSummarizeOmissionModal = (
+    message: string,
+    omissions: SuspectedOmissionItem[],
+    draftActions: string[],
+  ) => {
+    $<HTMLElement>("summarizeOmissionMessage").textContent = message;
+
+    const omissionUl = $<HTMLUListElement>("summarizeOmissionList");
+    omissionUl.replaceChildren();
+    for (const item of omissions) {
+      const li = document.createElement("li");
+      li.textContent = `[${item.chunk_label}] ${item.action_item}（${item.reason}）`;
+      omissionUl.appendChild(li);
+    }
+
+    const draftUl = $<HTMLUListElement>("summarizeDraftActionsList");
+    draftUl.replaceChildren();
+    if (draftActions.length === 0) {
+      const emptyLi = document.createElement("li");
+      emptyLi.textContent = "（生成されたネクストアクションはありません）";
+      draftUl.appendChild(emptyLi);
+    } else {
+      for (const act of draftActions) {
+        const li = document.createElement("li");
+        li.textContent = act;
+        draftUl.appendChild(li);
+      }
+    }
+
+    $<HTMLButtonElement>("confirmForceSummarizeBtn").disabled = isCurrentMeetingLocked();
+    const dlg = $<HTMLDialogElement>("summarizeOmissionDialog");
+    if (!dlg.open) {
+      dlg.showModal();
+    }
+  };
+
+  const executeSummarizeMeeting = async (forceComplete = false): Promise<void> => {
     if (!currentMeetingId || isCurrentMeetingLocked()) return;
     const sessionToken = meetingSession.currentToken;
     const targetMeetingId = currentMeetingId;
@@ -3561,10 +3601,18 @@ function bindEvents(): void {
           use_mock: shouldUseMock(),
           facilitator_id: currentAnnouncerPreset,
           speaker_id: getCurrentVoiceSpeakerId(),
+          force_complete: forceComplete,
         }),
       });
 
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
+
+      const omissionDlg = document.getElementById(
+        "summarizeOmissionDialog",
+      ) as HTMLDialogElement | null;
+      if (omissionDlg?.open) {
+        omissionDlg.close();
+      }
 
       meetingSummarizing = false;
       if (res.agenda_state) {
@@ -3606,8 +3654,29 @@ function bindEvents(): void {
       localVoiceActionInFlight = false;
       avatar.setState("idle");
       applyMeetingEditableState();
-      showToast((err as Error).message, "error");
+      const hold = resolveSummarizeHoldError(err);
+      if (hold.isOmissionHold) {
+        openSummarizeOmissionModal(
+          hold.toastMessage,
+          hold.suspectedOmissions,
+          hold.draftNextActions,
+        );
+      }
+      showToast(hold.toastMessage, "error", 7000);
     }
+  };
+
+  $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
+    await executeSummarizeMeeting(false);
+  });
+
+  const summarizeOmissionDialog = $<HTMLDialogElement>("summarizeOmissionDialog");
+  $<HTMLButtonElement>("cancelForceSummarizeBtn").addEventListener("click", () => {
+    summarizeOmissionDialog.close();
+  });
+  $<HTMLButtonElement>("confirmForceSummarizeBtn").addEventListener("click", async () => {
+    summarizeOmissionDialog.close();
+    await executeSummarizeMeeting(true);
   });
 
   // MDL-01: ボード手動追加・編集モーダル & MDL-05: 削除競合再確認モーダル

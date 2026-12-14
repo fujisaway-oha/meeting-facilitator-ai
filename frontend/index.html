@@ -640,6 +640,26 @@
     </div>
   </dialog>
 
+  <!-- MDL-06: まとめ統合時の欠落疑い確認モーダル（確定保留） -->
+  <dialog id="summarizeOmissionDialog" class="modal-dialog" closedby="any" aria-labelledby="summarizeOmissionTitle">
+    <div class="dialog-inner">
+      <h2 id="summarizeOmissionTitle">議事録確定前の欠落確認（確定保留中）</h2>
+      <p id="summarizeOmissionMessage" class="drawer-subtext"></p>
+      <section>
+        <h3>区間要約から欠落の疑いがある項目</h3>
+        <ul id="summarizeOmissionList" class="card-list-light"></ul>
+      </section>
+      <section>
+        <h3>現在生成されているネクストアクション案</h3>
+        <ul id="summarizeDraftActionsList" class="card-list-light"></ul>
+      </section>
+      <div class="dialog-buttons">
+        <button id="confirmForceSummarizeBtn" type="button" class="btn-primary">内容を確認してこのまま確定</button>
+        <button id="cancelForceSummarizeBtn" type="button" class="btn-ghost-light">保留してボード確認・再実行</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- 非ブロッキング・トースト通知コンテナ -->
   <div id="toastContainer" class="toast-stack" aria-live="polite"></div>
 </body>

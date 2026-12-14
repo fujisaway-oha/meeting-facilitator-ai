@@ -14,6 +14,7 @@ export interface ModelsConfigStatusInfo {
   ok: boolean;
   used_fallback: boolean;
   fallback_roles: string[];
+  fallback_params?: Record<string, number>;
   config_path: string;
   errors: string[];
   effective_models: Record<string, string>;
@@ -114,13 +115,25 @@ export function buildModelsConfigWarning(
     : [];
   const reasonText =
     errors.length > 0 ? errors.join(" / ") : "設定内容に不備があります。";
-  const rolesText =
-    Array.isArray(status.fallback_roles) && status.fallback_roles.length > 0
-      ? `（対象: ${status.fallback_roles.join(", ")}）`
-      : "";
+  const fallbackRoles = Array.isArray(status.fallback_roles)
+    ? status.fallback_roles
+    : [];
+  if (fallbackRoles.length > 0) {
+    const rolesText = `（対象: ${fallbackRoles.join(", ")}）`;
+    return {
+      title: `⚠️ モデル設定に不備があるため既定モデルへ切り替えました${rolesText}`,
+      errors,
+      toastMessage: `config/models.yaml の読み込みに失敗したため既定設定で動作します: ${reasonText}`,
+    };
+  }
+  const fallbackParamKeys = status.fallback_params
+    ? Object.keys(status.fallback_params)
+    : [];
+  const paramsText =
+    fallbackParamKeys.length > 0 ? `（対象: ${fallbackParamKeys.join(", ")}）` : "";
   return {
-    title: `⚠️ モデル設定に不備があるため既定モデルへ切り替えました${rolesText}`,
+    title: `⚠️ モデル設定の一部項目に不備があるため既定値を使用します${paramsText}`,
     errors,
-    toastMessage: `config/models.yaml の読み込みに失敗したため既定設定で動作します: ${reasonText}`,
+    toastMessage: `config/models.yaml の一部項目が不正なため既定値を使用します: ${reasonText}`,
   };
 }
