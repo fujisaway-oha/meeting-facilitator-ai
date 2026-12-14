@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -221,6 +222,7 @@ class SummarizeRequest(BaseModel):
     facilitator_id: str | None = None
     speaker_id: int | None = None
     force_complete: bool = False
+    draft_id: str | None = None
 
 
 class GreetRequest(BaseModel):
@@ -554,28 +556,72 @@ async def _run_agenda_speech(
     return speak_payload
 
 
-def _meeting_summary_fingerprint(detail: dict[str, Any]) -> tuple[int, int, str]:
+class SummarizerDraftStaleError(RuntimeError):
+    """確認待ち中に会議状態や下書きが変化し、古い確定指示を無効化して再確認を求めるエラー（#47）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        draft_id: str,
+        draft_result: dict[str, Any],
+        suspected_omissions: list[dict[str, str]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.draft_id = draft_id
+        self.draft_result = draft_result
+        self.suspected_omissions = suspected_omissions or []
+
+
+def _meeting_summary_fingerprint(detail: dict[str, Any]) -> tuple[Any, ...]:
     board_ver = int(detail["meeting"].get("board_version", 0))
+    board_snapshot = tuple(
+        (
+            cat,
+            tuple(
+                (
+                    str(it.get("id", "")),
+                    int(it.get("version", 1)),
+                    str(it.get("content", "")),
+                    bool(it.get("is_locked", False)),
+                )
+                for it in detail.get("board", {}).get(cat, [])
+            ),
+        )
+        for cat in db.CATEGORIES
+    )
     utterances = detail.get("utterances", [])
     last_uid = str(utterances[-1].get("id", "")) if utterances else ""
-    return (board_ver, len(utterances), last_uid)
+    return (board_ver, board_snapshot, len(utterances), last_uid)
 
 
 async def _build_summarizer_hold_json_response(
     meeting_id: str,
-    exc: agents.SummarizerOmissionSuspectedError | agents.SummarizerInputLimitExceededError,
+    exc: (
+        agents.SummarizerOmissionSuspectedError
+        | agents.SummarizerInputLimitExceededError
+        | SummarizerDraftStaleError
+    ),
 ) -> JSONResponse:
     if not scribe_coordinator.is_summarizing(meeting_id):
         await ws_manager.broadcast(meeting_id, "avatar.state", {"state": "idle"})
-    if isinstance(exc, agents.SummarizerOmissionSuspectedError):
+    if isinstance(exc, (agents.SummarizerOmissionSuspectedError, SummarizerDraftStaleError)):
         draft = exc.draft_result
+        draft_id = str(getattr(exc, "draft_id", "") or "")
+        error_code = (
+            "summarizer_draft_stale"
+            if isinstance(exc, SummarizerDraftStaleError)
+            else "summarizer_omission_suspected"
+        )
         return JSONResponse(
             status_code=409,
             content={
                 "detail": str(exc),
-                "error_code": "summarizer_omission_suspected",
+                "error_code": error_code,
+                "draft_id": draft_id,
                 "suspected_omissions": exc.suspected_omissions,
                 "draft_summary": {
+                    "draft_id": draft_id,
                     "spoken_closing": draft.get("spoken_closing", ""),
                     "next_actions": draft.get("next_actions", []),
                     "markdown_report": draft.get("markdown_report", ""),
@@ -605,6 +651,7 @@ async def _execute_summarize_flow(
     facilitator_id: str | None = None,
     speaker_id: int | None = None,
     force_complete: bool = False,
+    confirmed_draft_id: str | None = None,
 ) -> dict[str, Any]:
     persona = personas.get_persona(facilitator_id)
     resolved_speaker = personas.resolve_speaker_id(persona.id, speaker_id)
@@ -619,8 +666,16 @@ async def _execute_summarize_flow(
                 preview_agenda_state, snapshot_dt = db.preview_finalized_agenda_state(meeting_id)
                 fingerprint = _meeting_summary_fingerprint(detail)
 
+                cleaned_draft_id = (confirmed_draft_id or "").strip()
                 cached_entry = _pending_summary_drafts.get(meeting_id) if force_complete else None
-                if cached_entry and cached_entry.get("fingerprint") == fingerprint:
+                can_commit_cached = bool(
+                    force_complete
+                    and cleaned_draft_id
+                    and cached_entry
+                    and cached_entry.get("draft_id") == cleaned_draft_id
+                    and cached_entry.get("fingerprint") == fingerprint
+                )
+                if can_commit_cached:
                     cached_draft = dict(cached_entry["draft"])
                     plain_board = {
                         cat: [str(it.get("content", "")).strip() for it in detail["board"].get(cat, [])]
@@ -643,6 +698,7 @@ async def _execute_summarize_flow(
                     )
                     sum_res = cached_draft
                 else:
+                    stale_force_confirm = bool(force_complete)
                     try:
                         async with scribe_coordinator.foreground_priority():
                             sum_res = await asyncio.to_thread(
@@ -656,14 +712,29 @@ async def _execute_summarize_flow(
                                 use_mock,
                                 preview_agenda_state,
                                 persona.id,
-                                force_complete,
+                                False,
                             )
                     except agents.SummarizerOmissionSuspectedError as exc:
+                        new_draft_id = str(uuid.uuid4())
+                        exc.draft_id = new_draft_id  # type: ignore[attr-defined]
                         _pending_summary_drafts[meeting_id] = {
+                            "draft_id": new_draft_id,
                             "fingerprint": fingerprint,
                             "draft": exc.draft_result,
                         }
                         raise
+                    if stale_force_confirm:
+                        new_draft_id = str(uuid.uuid4())
+                        _pending_summary_drafts[meeting_id] = {
+                            "draft_id": new_draft_id,
+                            "fingerprint": fingerprint,
+                            "draft": sum_res,
+                        }
+                        raise SummarizerDraftStaleError(
+                            "確認待ち中に会議内容または下書きが更新されたため、古い確定指示を無効にしました。最新の生成結果を確認したうえで再度確定してください。",
+                            draft_id=new_draft_id,
+                            draft_result=sum_res,
+                        )
 
                 _pending_summary_drafts.pop(meeting_id, None)
                 final_agenda_state = db.complete_meeting_summary(
@@ -1147,6 +1218,7 @@ async def api_voice_chat(
     except (
         agents.SummarizerOmissionSuspectedError,
         agents.SummarizerInputLimitExceededError,
+        SummarizerDraftStaleError,
     ) as exc:
         return await _build_summarizer_hold_json_response(meeting_id, exc)
     except scribe_queue.MeetingSummarizingError as exc:
@@ -1168,8 +1240,16 @@ async def api_voice_chat(
 def _validate_patch_expected_version(raw: Any) -> int | None:
     if raw is None:
         return None
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or raw < 1
+        or raw > db.MAX_EXPECTED_VERSION
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"expected_version は 1〜{db.MAX_EXPECTED_VERSION} の整数で指定してください。",
+        )
     return raw
 
 
@@ -1177,14 +1257,25 @@ def _parse_delete_expected_version(raw: str | int | None) -> int | None:
     if raw is None or raw == "":
         return None
     if isinstance(raw, bool):
-        raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+        raise HTTPException(
+            status_code=400,
+            detail=f"expected_version は 1〜{db.MAX_EXPECTED_VERSION} の整数で指定してください。",
+        )
     if isinstance(raw, int):
-        if raw < 1:
-            raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+        if raw < 1 or raw > db.MAX_EXPECTED_VERSION:
+            raise HTTPException(
+                status_code=400,
+                detail=f"expected_version は 1〜{db.MAX_EXPECTED_VERSION} の整数で指定してください。",
+            )
         return raw
-    if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]*", raw):
-        return int(raw)
-    raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+    if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]*", raw) and len(raw) <= 19:
+        ver = int(raw)
+        if 1 <= ver <= db.MAX_EXPECTED_VERSION:
+            return ver
+    raise HTTPException(
+        status_code=400,
+        detail=f"expected_version は 1〜{db.MAX_EXPECTED_VERSION} の整数で指定してください。",
+    )
 
 
 # --- Manual Board Edit / Lock ---
@@ -1545,10 +1636,12 @@ async def api_summarize(meeting_id: str, body: SummarizeRequest) -> Any:
             facilitator_id=body.facilitator_id,
             speaker_id=body.speaker_id,
             force_complete=body.force_complete,
+            confirmed_draft_id=body.draft_id,
         )
     except (
         agents.SummarizerOmissionSuspectedError,
         agents.SummarizerInputLimitExceededError,
+        SummarizerDraftStaleError,
     ) as exc:
         return await _build_summarizer_hold_json_response(meeting_id, exc)
     except scribe_queue.MeetingSummarizingError as exc:

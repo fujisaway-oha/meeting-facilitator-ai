@@ -234,7 +234,10 @@ def _validate_numeric_value(
 
     if not isinstance(raw_val, (int, float)):
         return False, None, f"{range_label}である必要があります"
-    num = float(raw_val)
+    try:
+        num = float(raw_val)
+    except OverflowError:
+        return False, None, f"{range_label}の範囲外です"
     if not math.isfinite(num):
         return False, None, f"{range_label}である必要があります（有限数値のみ）"
     if num < float(min_val) or num > float(max_val):
@@ -274,8 +277,11 @@ def _validate_numeric_section(
         else:
             merged_section[key] = default_val
             fallback_params[full_key] = default_val
+            raw_preview = repr(raw_val)
+            if len(raw_preview) > 64:
+                raw_preview = raw_preview[:61] + "..."
             errors.append(
-                f"設定項目 '{full_key}' が不正です（{reason} / 指定値: {raw_val!r}）。"
+                f"設定項目 '{full_key}' が不正です（{reason} / 指定値: {raw_preview}）。"
                 f"既定値 {default_val} を使用します。"
             )
 

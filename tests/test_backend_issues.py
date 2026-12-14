@@ -2109,7 +2109,7 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
         self.assertEqual(req_by_content["デザイン案A"], id_a)
         self.assertEqual(board2["undecided"][0]["id"], id_x)
 
-        # 元のIDで手動編集が正しく反映され、変更前項目が残らないこと
+        # 元のIDで手動編集が正しく反映され、変更前項目が残らないこと（並び順に依存せずIDキーで照合: #63）
         board3 = db.upsert_manual_board_item(
             self.meeting_id,
             category="requests",
@@ -2118,9 +2118,14 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
             is_locked=True,
             expected_version=1,
         )
+        self.assertEqual(len(board3["requests"]), 2)
+        by_id3 = {it["id"]: (it["content"], it["is_locked"]) for it in board3["requests"]}
         self.assertEqual(
-            [(it["id"], it["content"], it["is_locked"]) for it in board3["requests"]],
-            [(id_a, "デザイン案A（確定）", True), (req_by_content["新規要望B"], "新規要望B", False)],
+            by_id3,
+            {
+                id_a: ("デザイン案A（確定）", True),
+                req_by_content["新規要望B"]: ("新規要望B", False),
+            },
         )
 
         # カテゴリ移動時も既存IDを維持すること
@@ -2135,6 +2140,60 @@ class TestIssue41BoardItemIdStabilityAndConflict(unittest.IsolatedAsyncioTestCas
         )
         self.assertEqual(board4["decisions"][0]["id"], id_x)
         self.assertEqual(board4["decisions"][0]["content"], "未決X")
+
+    async def test_sync_board_preserves_item_ids_across_same_second_and_next_second_updates(
+        self,
+    ) -> None:
+        """更新時刻が同一秒のケースと秒をまたぐケースの両方で並び順に依存せずID・内容・保護状態が維持されること（#63）。"""
+        for scenario_label, edit_ts in (
+            ("same_second", "2026-12-14T12:00:00+00:00"),
+            ("next_second", "2026-12-14T12:00:01+00:00"),
+        ):
+            with self.subTest(scenario=scenario_label):
+                created = db.create_meeting(
+                    project_id=self.meeting["meeting"]["project_id"],
+                    title=f"秒境界検証-{scenario_label}",
+                    agenda="ID維持確認",
+                    duration_minutes=30,
+                    carry_over=False,
+                )
+                mid = created["meeting"]["id"]
+                with mock.patch.object(db, "_now_iso", return_value="2026-12-14T12:00:00+00:00"):
+                    b1 = db.sync_board_from_scribe(
+                        mid,
+                        {
+                            "decisions": [],
+                            "requests": ["項目A", "項目B"],
+                            "waiting_materials": [],
+                            "undecided": [],
+                        },
+                    )
+                id_by_content = {it["content"]: it["id"] for it in b1["requests"]}
+                id_a = id_by_content["項目A"]
+                id_b = id_by_content["項目B"]
+
+                with mock.patch.object(db, "_now_iso", return_value=edit_ts):
+                    b2 = db.upsert_manual_board_item(
+                        mid,
+                        category="requests",
+                        content="項目A（編集後）",
+                        item_id=id_a,
+                        is_locked=True,
+                        expected_version=1,
+                    )
+                self.assertEqual(len(b2["requests"]), 2)
+                self.assertEqual(len({it["id"] for it in b2["requests"]}), 2)
+                after_by_id = {
+                    it["id"]: (it["content"], it["is_locked"], it["version"])
+                    for it in b2["requests"]
+                }
+                self.assertEqual(
+                    after_by_id,
+                    {
+                        id_a: ("項目A（編集後）", True, 2),
+                        id_b: ("項目B", False, 1),
+                    },
+                )
 
     async def test_upsert_manual_board_item_raises_not_found_for_deleted_item(self) -> None:
         board = db.sync_board_from_scribe(
@@ -3849,15 +3908,21 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("鈴木", hold_body["suspected_omissions"][0]["action_item"])
                     self.assertIn("6月18日", hold_body["suspected_omissions"][0]["action_item"])
 
-                    # 会議が completed にならず active のまま保留されていること
+                    # 会議が completed にならず active のまま保留され、一意の draft_id が返ること
                     still_active = db.get_meeting_detail(mid)
                     self.assertEqual(still_active["meeting"]["status"], "active")
+                    draft_id = hold_body.get("draft_id")
+                    self.assertTrue(isinstance(draft_id, str) and len(draft_id) > 0)
 
-                    # 利用者が確認後に force_complete=True で確定すると、再推論なしで即座に completed になること
+                    # 利用者が確認後に一致する draft_id を添えて force_complete=True で確定すると、再推論なしで即座に completed になること
                     calls_before_force = reduce_attempts
                     done_res = await backend_main.api_summarize(
                         mid,
-                        backend_main.SummarizeRequest(use_mock=False, force_complete=True),
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=draft_id,
+                        ),
                     )
                     self.assertEqual(reduce_attempts, calls_before_force)
                     self.assertTrue(done_res["is_summary"])
@@ -3866,6 +3931,280 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(completed_detail["meeting"]["status"], "completed")
             finally:
                 sys.modules.pop("backend.main", None)
+
+    async def test_force_complete_rejects_stale_draft_when_state_changes_or_draft_missing(
+        self,
+    ) -> None:
+        """確認待ち中のボード変更・発言追加・別端末下書き差し替え・再起動消失時は古い確定指示を無効にし再確認を求める（#47）。"""
+        from tests import verify_long_meeting_summarizer as verifier
+
+        scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+        try:
+            import fastapi  # type: ignore  # noqa: F401
+            patch_ctx = mock.patch.dict(sys.modules, {})
+        except ModuleNotFoundError:
+            patch_ctx = mock.patch.dict(sys.modules, _build_fastapi_stubs_for_main_tests())
+
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            from backend import main as backend_main
+
+            try:
+                async def _setup_pending_hold() -> tuple[str, str, dict]:
+                    mid = self._new_meeting("確定状態一致検証")
+                    for u in scenario["utterances"]:
+                        db.add_utterance(mid, text=u["text"], speaker=u["speaker"], source="stt")
+                    db.sync_board_from_scribe(
+                        mid,
+                        {
+                            "decisions": [it["content"] for it in scenario["board"]["decisions"]],
+                            "requests": [],
+                            "waiting_materials": [],
+                            "undecided": [],
+                        },
+                    )
+                    drop_mode = {"drop": "suzuki"}
+
+                    def _fake_ollama(meeting_id, role, messages, **kwargs):
+                        user_c = messages[-1]["content"]
+                        if "【対象区間】" in user_c:
+                            decisions: list[str] = []
+                            actions: list[str] = []
+                            if "ミドリポータル" in user_c:
+                                decisions.append("ミドリポータルに決定")
+                                actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                            if "お問い合わせフォーム" in user_c:
+                                decisions.append("お問い合わせフォームは2系統で決定")
+                                actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                            if "負荷テスト" in user_c:
+                                decisions.append("本番リハーサル実施を決定")
+                                actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                            return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
+
+                        if drop_mode["drop"] == "suzuki":
+                            acts = [
+                                "【佐藤】トップ画面仕様書を共有（6月10日）",
+                                "【高橋】検証環境を構築して報告（6月25日）",
+                            ]
+                        elif drop_mode["drop"] == "takahashi":
+                            acts = [
+                                "【佐藤】トップ画面仕様書を共有（6月10日）",
+                                "【鈴木】ワイヤーフレームを提出（6月18日）",
+                            ]
+                        else:
+                            acts = [
+                                "【佐藤】トップ画面仕様書を共有（6月10日）",
+                                "【鈴木】ワイヤーフレームを提出（6月18日）",
+                                "【高橋】検証環境を構築して報告（6月25日）",
+                            ]
+                        return ({"spoken_closing": "まとめます。", "next_actions": acts}, "gemma3:12b")
+
+                    with mock.patch.object(
+                        agents, "_call_ollama_json_with_retry", side_effect=_fake_ollama
+                    ), mock.patch.object(
+                        backend_main.audio, "synthesize_voicevox", return_value=None
+                    ):
+                        hold_res = await backend_main.api_summarize(
+                            mid,
+                            backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                        )
+                    self.assertEqual(hold_res.status_code, 409)
+                    hold_body = json.loads(hold_res.body.decode("utf-8"))
+                    return mid, hold_body["draft_id"], drop_mode
+
+                # 1. ボード変更後に古い draft_id で force_complete=True -> 別の欠落内容で確定せず 409 で再確認
+                mid1, draft_id1, drop_mode1 = await _setup_pending_hold()
+                db.upsert_manual_board_item(
+                    mid1, category="decisions", content="別端末で追加した決定", is_locked=True
+                )
+                drop_mode1["drop"] = "takahashi"
+
+                def _fake_regen_takahashi(meeting_id, role, messages, **kwargs):
+                    user_c = messages[-1]["content"]
+                    if "【対象区間】" in user_c:
+                        decisions, actions = [], []
+                        if "ミドリポータル" in user_c:
+                            decisions.append("ミドリポータルに決定")
+                            actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                        if "お問い合わせフォーム" in user_c:
+                            decisions.append("お問い合わせフォーム2系統")
+                            actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                        if "負荷テスト" in user_c:
+                            decisions.append("本番リハーサル実施")
+                            actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                        return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
+                    return (
+                        {
+                            "spoken_closing": "再生成まとめ",
+                            "next_actions": [
+                                "【佐藤】トップ画面仕様書を共有（6月10日）",
+                                "【鈴木】ワイヤーフレームを提出（6月18日）",
+                            ],
+                        },
+                        "gemma3:12b",
+                    )
+
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_regen_takahashi
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    stale_res1 = await backend_main.api_summarize(
+                        mid1,
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=draft_id1,
+                        ),
+                    )
+                self.assertEqual(stale_res1.status_code, 409)
+                stale_body1 = json.loads(stale_res1.body.decode("utf-8"))
+                self.assertEqual(stale_body1["error_code"], "summarizer_omission_suspected")
+                self.assertNotEqual(stale_body1["draft_id"], draft_id1)
+                self.assertEqual(db.get_meeting_detail(mid1)["meeting"]["status"], "active")
+
+                # 新しい draft_id でなら再生成なしで確定できる
+                with mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    ok_res1 = await backend_main.api_summarize(
+                        mid1,
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=stale_body1["draft_id"],
+                        ),
+                    )
+                self.assertTrue(ok_res1["is_summary"])
+                self.assertEqual(db.get_meeting_detail(mid1)["meeting"]["status"], "completed")
+
+                # 2. 発言追加後に再生成が完全出力を返しても即確定せず summarizer_draft_stale (409) で再確認を求める
+                mid2, draft_id2, _ = await _setup_pending_hold()
+                db.add_utterance(mid2, text="追加の発言です", speaker="田中", source="stt")
+
+                def _fake_regen_complete(meeting_id, role, messages, **kwargs):
+                    user_c = messages[-1]["content"]
+                    if "【対象区間】" in user_c:
+                        decisions, actions = [], []
+                        if "ミドリポータル" in user_c:
+                            decisions.append("ミドリポータルに決定")
+                            actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                        if "お問い合わせフォーム" in user_c:
+                            decisions.append("お問い合わせフォーム2系統")
+                            actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                        if "負荷テスト" in user_c:
+                            decisions.append("本番リハーサル実施")
+                            actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                        return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
+                    return (
+                        {
+                            "spoken_closing": "最新の完全まとめ",
+                            "next_actions": [
+                                "【佐藤】トップ画面仕様書を共有（6月10日）",
+                                "【鈴木】ワイヤーフレームを提出（6月18日）",
+                                "【高橋】検証環境を構築して報告（6月25日）",
+                            ],
+                        },
+                        "gemma3:12b",
+                    )
+
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_regen_complete
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    stale_res2 = await backend_main.api_summarize(
+                        mid2,
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=draft_id2,
+                        ),
+                    )
+                self.assertEqual(stale_res2.status_code, 409)
+                stale_body2 = json.loads(stale_res2.body.decode("utf-8"))
+                self.assertEqual(stale_body2["error_code"], "summarizer_draft_stale")
+                self.assertNotEqual(stale_body2["draft_id"], draft_id2)
+                self.assertEqual(len(stale_body2["draft_summary"]["next_actions"]), 3)
+                self.assertEqual(db.get_meeting_detail(mid2)["meeting"]["status"], "active")
+
+                # 3. 別端末による下書き差し替え・再起動消失・draft_id不一致でも古い指示を無効にする
+                mid3, draft_id3, _ = await _setup_pending_hold()
+                # 別端末が再要約して別の draft_id に差し替えたケース
+                backend_main._pending_summary_drafts[mid3]["draft_id"] = "other-terminal-draft-id"
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_regen_complete
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    stale_res3 = await backend_main.api_summarize(
+                        mid3,
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=draft_id3,
+                        ),
+                    )
+                self.assertEqual(stale_res3.status_code, 409)
+                self.assertEqual(db.get_meeting_detail(mid3)["meeting"]["status"], "active")
+
+                # 再起動による下書き消失時
+                backend_main._pending_summary_drafts.pop(mid3, None)
+                with mock.patch.object(
+                    agents, "_call_ollama_json_with_retry", side_effect=_fake_regen_complete
+                ), mock.patch.object(
+                    backend_main.audio, "synthesize_voicevox", return_value=None
+                ):
+                    stale_res4 = await backend_main.api_summarize(
+                        mid3,
+                        backend_main.SummarizeRequest(
+                            use_mock=False,
+                            force_complete=True,
+                            draft_id=draft_id3,
+                        ),
+                    )
+                self.assertEqual(stale_res4.status_code, 409)
+                self.assertEqual(db.get_meeting_detail(mid3)["meeting"]["status"], "active")
+            finally:
+                sys.modules.pop("backend.main", None)
+
+    def test_omission_detector_rejects_same_line_swap_and_changed_task_action(self) -> None:
+        """本体側の欠落判定でも同一行期限入れ替えと作業内容変更を検出し、正しい3件は見逃さない（#47）。"""
+        digests = [
+            {"label": "パート 1/3", "action_items": ["【佐藤】トップ画面仕様書を共有（6月10日）"]},
+            {"label": "パート 2/3", "action_items": ["【鈴木】ワイヤーフレームを提出（6月18日）"]},
+            {"label": "パート 3/3", "action_items": ["【高橋】検証環境を構築して本番リハーサル報告（6月25日）"]},
+        ]
+
+        # 1. 同一行で期限が入れ替わったケース -> 佐藤・鈴木とも欠落候補に挙がる
+        swapped_same_line = [
+            "【佐藤】トップ画面仕様書を共有（6月18日）、【鈴木】ワイヤーフレームを提出（6月10日）",
+            "【高橋】検証環境を構築して本番リハーサル報告（6月25日）",
+        ]
+        omitted_swap = agents._find_suspected_omitted_chunk_actions(digests, swapped_same_line)
+        omitted_swap_items = {it["action_item"] for it in omitted_swap}
+        self.assertIn("【佐藤】トップ画面仕様書を共有（6月10日）", omitted_swap_items)
+        self.assertIn("【鈴木】ワイヤーフレームを提出（6月18日）", omitted_swap_items)
+
+        # 2. 作業対象・動作が「トップ画面を廃止」に変わったケース -> 佐藤が欠落候補に挙がる
+        changed_action = [
+            "【佐藤】トップ画面を廃止（6月10日）",
+            "【鈴木】ワイヤーフレームを提出（6月18日）",
+            "【高橋】検証環境を構築して本番リハーサル報告（6月25日）",
+        ]
+        omitted_changed = agents._find_suspected_omitted_chunk_actions(digests, changed_action)
+        self.assertEqual(len(omitted_changed), 1)
+        self.assertIn("佐藤", omitted_changed[0]["action_item"])
+
+        # 3. 正しい3件は欠落候補0件
+        valid = [
+            "【佐藤】トップ画面仕様書を共有（6月10日）",
+            "【鈴木】ワイヤーフレームを提出（6月18日）",
+            "【高橋】検証環境を構築して本番リハーサル報告（6月25日）",
+        ]
+        self.assertEqual(agents._find_suspected_omitted_chunk_actions(digests, valid), [])
 
 
 class TestIssue55LongMeetingVerifier(unittest.TestCase):
@@ -4025,6 +4364,122 @@ class TestIssue55LongMeetingVerifier(unittest.TestCase):
         self.assertEqual(observed_metas[0]["chunk_count"], 1)
         self.assertTrue(observed_metas[1]["chunked"])
         self.assertGreaterEqual(observed_metas[1]["chunk_count"], 2)
+
+    def test_verifier_rejects_same_line_swap_and_changed_task_and_continues_after_timeout(
+        self,
+    ) -> None:
+        """同一行期限入れ替え・作業内容変更を不合格にし、1ケース目失敗時も後続ケースを実行して終了コード1を返す（#55）。"""
+        from tests import verify_long_meeting_summarizer as verifier
+
+        chunked_scenario = verifier.build_synthetic_long_meeting(
+            total_utterances=verifier.CHUNKED_UTTERANCES
+        )
+        markers = chunked_scenario["expected_markers"]
+        valid_chunk_digests = [
+            {"decisions": ["新ポータル名称はミドリポータルに決定"], "action_items": []},
+            {"decisions": ["お問い合わせフォームはメール通知と管理画面一覧で決定"], "action_items": []},
+            {"decisions": ["本番リハーサル・負荷テストを実施することに決定"], "action_items": []},
+        ]
+        valid_actions = [
+            "【佐藤】トップ画面仕様書を共有（6月10日）",
+            "【鈴木】ワイヤーフレームを提出（6月18日）",
+            "【高橋】検証環境を構築して本番リハーサル報告（6月25日）",
+        ]
+
+        # 1. 1つの配列要素に佐藤・6月18日と鈴木・6月10日が混在 -> 不合格
+        err_same_line_swap = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [
+                    "【佐藤】トップ画面仕様書を共有（6月18日）、【鈴木】ワイヤーフレームを提出（6月10日）",
+                    valid_actions[2],
+                ],
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("冒頭" in e for e in err_same_line_swap))
+        self.assertTrue(any("中盤" in e for e in err_same_line_swap))
+
+        # 2. 対象名の一部（トップ画面）のみで動作・成果物が「トップ画面を廃止」に変更 -> 不合格
+        err_changed_task = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": [
+                    "【佐藤】トップ画面を廃止（6月10日）",
+                    valid_actions[1],
+                    valid_actions[2],
+                ],
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertTrue(any("冒頭" in e for e in err_changed_task))
+
+        # 3. 正しい3件は合格
+        err_ok = verifier.evaluate_summarizer_output(
+            {
+                "spoken_closing": "完了",
+                "next_actions": valid_actions,
+                "summary_meta": {
+                    "chunked": True,
+                    "chunk_count": 3,
+                    "chunk_digests": valid_chunk_digests,
+                },
+            },
+            markers,
+            expect_chunked=True,
+        )
+        self.assertEqual(err_ok, [])
+
+        # 4. 1ケース目がタイムアウト（RuntimeError）で失敗しても2ケース目を実行し、全体は終了コード1を返すこと
+        executed_cases: list[tuple[int, bool]] = []
+
+        def _fake_scenario_runner(*, total_utterances: int, expect_chunked: bool):
+            executed_cases.append((total_utterances, expect_chunked))
+            if not expect_chunked:
+                raise RuntimeError("Ollama timeout")
+            return (
+                True,
+                [],
+                {
+                    "summary_meta": {"chunked": True, "chunk_count": 3},
+                },
+            )
+
+        # run_verification_scenario の例外捕捉を直接テストする
+        with mock.patch.object(
+            agents, "check_ollama", return_value={"connected": True, "models": ["gemma3:12b"]}
+        ), mock.patch.object(
+            agents,
+            "run_summarizer",
+            side_effect=[
+                RuntimeError("90秒タイムアウト"),
+                {
+                    "spoken_closing": "完了",
+                    "next_actions": valid_actions,
+                    "summary_meta": {
+                        "chunked": True,
+                        "chunk_count": 3,
+                        "chunk_digests": valid_chunk_digests,
+                    },
+                },
+            ],
+        ) as mocked_summarizer:
+            exit_after_timeout = verifier.main()
+
+        self.assertEqual(exit_after_timeout, 1)
+        self.assertEqual(mocked_summarizer.call_count, 2)
 
 
 class TestIssue57ModelsConfigNumericValidation(unittest.TestCase):
@@ -4193,6 +4648,42 @@ class TestIssue57ModelsConfigNumericValidation(unittest.TestCase):
                 role = section.split(".", 1)[1]
                 self.assertEqual(loaded["agents"][role][key], expected_default)
 
+    def test_huge_integer_temperature_does_not_raise_overflow_error(self) -> None:
+        """temperature に350桁の正負整数を指定しても OverflowError を出さず安全に既定値へ戻す（#61）。"""
+        huge_pos = int("9" * 350)
+        huge_neg = -huge_pos
+        for label, bad_temp in (("huge_pos", huge_pos), ("huge_neg", huge_neg)):
+            with self.subTest(case=label):
+                data = self._load_base_models_yaml()
+                data["agents"]["scribe"]["temperature"] = bad_temp
+                self._write_temp_yaml(f"{label}_temp.yaml", data)
+
+                loaded, status = config.load_models_config_with_status()
+                self.assertFalse(status["ok"])
+                self.assertTrue(status["used_fallback"])
+                self.assertEqual(status["fallback_roles"], [])
+                self.assertEqual(status["fallback_params"], {"agents.scribe.temperature": 0.1})
+                self.assertTrue(
+                    any("agents.scribe.temperature" in e and "0.1" in e for e in status["errors"])
+                )
+                self.assertEqual(loaded["agents"]["scribe"]["model"], "qwen2.5:14b")
+                self.assertEqual(loaded["agents"]["scribe"]["temperature"], 0.1)
+
+                model, temp, timeout, keep_alive = agents._resolve_agent_params("scribe")
+                self.assertEqual(model, "qwen2.5:14b")
+                self.assertEqual(temp, 0.1)
+                self.assertEqual(timeout, 90)
+                self.assertEqual(keep_alive, -1)
+
+        # 有効な境界値（0, 0.0, 2, 2.0）は引き続き正常扱い
+        for valid_temp in (0, 0.0, 2, 2.0):
+            data = self._load_base_models_yaml()
+            data["agents"]["scribe"]["temperature"] = valid_temp
+            self._write_temp_yaml(f"valid_edge_{valid_temp}.yaml", data)
+            loaded_ok, status_ok = config.load_models_config_with_status()
+            self.assertTrue(status_ok["ok"])
+            self.assertEqual(loaded_ok["agents"]["scribe"]["temperature"], float(valid_temp))
+
 
 class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -4231,7 +4722,18 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
         item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
         self.assertEqual(item["version"], 1)
 
-        invalid_values = [True, False, 1.0, 1.5, "1", "true", "false", 0, -1]
+        invalid_values = [
+            True,
+            False,
+            1.0,
+            1.5,
+            "1",
+            "true",
+            "false",
+            0,
+            -1,
+            db.MAX_EXPECTED_VERSION + 1,
+        ]
         for bad in invalid_values:
             with self.assertRaises(ValueError):
                 db.upsert_manual_board_item(
@@ -4283,6 +4785,8 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
                     "-1",
                     0,
                     -1,
+                    db.MAX_EXPECTED_VERSION + 1,
+                    str(db.MAX_EXPECTED_VERSION + 1),
                 ]
                 for bad_del in invalid_delete_values:
                     with self.assertRaises(backend_main.HTTPException) as del_exc:
@@ -4384,8 +4888,17 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
             item_id = item["id"]
             self.assertEqual(item["version"], 1)
 
-            # 2. 既存項目更新で true / false / 小数 / 数値文字列 / 0 / 負数 を拒否し内容・版を維持
-            for bad_raw in ("true", "false", "1.0", "1.5", '"1"', "0", "-1"):
+            # 2. 既存項目更新で true / false / 小数 / 数値文字列 / 0 / 負数 / 64bit上限+1 を拒否し内容・版を維持
+            for bad_raw in (
+                "true",
+                "false",
+                "1.0",
+                "1.5",
+                '"1"',
+                "0",
+                "-1",
+                str(db.MAX_EXPECTED_VERSION + 1),
+            ):
                 payload = (
                     f'{{"item_id": {json.dumps(item_id)}, '
                     f'"category": "decisions", '
@@ -4398,6 +4911,23 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
                 cur_item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
                 self.assertEqual(cur_item["content"], "公開日は15日")
                 self.assertEqual(cur_item["version"], 1)
+
+            # 2b. 有効範囲の上限値（9223372036854775807）で版不一致なら HTTP 409 を返しデータを変更しない（#62）
+            st_max_patch, body_max_patch = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "item_id": item_id,
+                        "category": "decisions",
+                        "content": "公開日は17日",
+                        "is_locked": True,
+                        "expected_version": db.MAX_EXPECTED_VERSION,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_max_patch, 409)
+            self.assertEqual(body_max_patch["error_code"], "board_item_version_conflict")
 
             # 3. 最新版 1 の更新は成功し version=2 になる
             st_ok, body_ok = await _call_asgi(
@@ -4434,7 +4964,7 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_stale, 409)
             self.assertEqual(body_stale["error_code"], "board_item_version_conflict")
 
-            # 5. DELETE のクエリパラメータも真偽値・小数等を拒否し、最新版 2 では成功する
+            # 5. DELETE のクエリパラメータも真偽値・小数・64bit上限超過等を拒否し、上限値不一致は409、最新版 2 では成功する
             del_path = f"/api/meetings/{self.meeting_id}/board-items/{item_id}"
             for bad_q in (
                 "expected_version=true",
@@ -4442,6 +4972,7 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
                 "expected_version=1.0",
                 "expected_version=1.5",
                 "expected_version=0",
+                f"expected_version={db.MAX_EXPECTED_VERSION + 1}",
             ):
                 st_del_bad, _ = await _call_asgi("DELETE", del_path, query=bad_q)
                 self.assertEqual(st_del_bad, 400, msg=f"{bad_q} should be 400")
@@ -4449,6 +4980,12 @@ class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
                     len(db.get_meeting_detail(self.meeting_id)["board"]["decisions"]),
                     1,
                 )
+
+            st_del_max, body_del_max = await _call_asgi(
+                "DELETE", del_path, query=f"expected_version={db.MAX_EXPECTED_VERSION}"
+            )
+            self.assertEqual(st_del_max, 409)
+            self.assertEqual(body_del_max["error_code"], "board_item_version_conflict")
 
             st_del_ok, body_del_ok = await _call_asgi(
                 "DELETE", del_path, query="expected_version=2"

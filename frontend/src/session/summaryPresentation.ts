@@ -71,7 +71,9 @@ export interface SuspectedOmissionItem {
 
 export interface SummarizeHoldResolution {
   isOmissionHold: boolean;
+  isDraftStaleHold: boolean;
   isInputLimitHold: boolean;
+  draftId: string | null;
   suspectedOmissions: SuspectedOmissionItem[];
   draftNextActions: string[];
   draftMarkdown: string;
@@ -98,7 +100,10 @@ export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution
       ? err.data
       : ((err as { data?: Record<string, unknown> } | null)?.data ?? {});
 
-  if (status === 409 && errorCode === "summarizer_omission_suspected") {
+  if (
+    status === 409 &&
+    (errorCode === "summarizer_omission_suspected" || errorCode === "summarizer_draft_stale")
+  ) {
     const rawOmissions = Array.isArray(data.suspected_omissions)
       ? data.suspected_omissions
       : [];
@@ -125,6 +130,13 @@ export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution
       data.draft_summary && typeof data.draft_summary === "object"
         ? (data.draft_summary as Record<string, unknown>)
         : {};
+    const draftIdRaw =
+      typeof data.draft_id === "string"
+        ? data.draft_id
+        : typeof rawDraft.draft_id === "string"
+          ? rawDraft.draft_id
+          : "";
+    const draftId = draftIdRaw.trim() || null;
     const draftNextActions = Array.isArray(rawDraft.next_actions)
       ? rawDraft.next_actions
           .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -134,8 +146,10 @@ export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution
       typeof rawDraft.markdown_report === "string" ? rawDraft.markdown_report : "";
 
     return {
-      isOmissionHold: true,
+      isOmissionHold: errorCode === "summarizer_omission_suspected",
+      isDraftStaleHold: errorCode === "summarizer_draft_stale",
       isInputLimitHold: false,
+      draftId,
       suspectedOmissions,
       draftNextActions,
       draftMarkdown,
@@ -146,7 +160,9 @@ export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution
   if (status === 409 && errorCode === "summarizer_input_limit_exceeded") {
     return {
       isOmissionHold: false,
+      isDraftStaleHold: false,
       isInputLimitHold: true,
+      draftId: null,
       suspectedOmissions: [],
       draftNextActions: [],
       draftMarkdown: "",
@@ -156,7 +172,9 @@ export function resolveSummarizeHoldError(err: unknown): SummarizeHoldResolution
 
   return {
     isOmissionHold: false,
+    isDraftStaleHold: false,
     isInputLimitHold: false,
+    draftId: null,
     suspectedOmissions: [],
     draftNextActions: [],
     draftMarkdown: "",

@@ -241,6 +241,7 @@ let currentBoard: BoardMap = emptyBoard();
 let editingBoardItemId: string | null = null;
 let editingBoardItemVersion: number | null = null;
 let pendingDeleteConflictItem: BoardItem | null = null;
+let pendingSummaryDraftId: string | null = null;
 let currentAgendaState: AgendaState | null = null;
 let serverClockOffsetMs = 0;
 let agendaTickTimer = 0;
@@ -2295,6 +2296,8 @@ function resetRecordingButtonsUi(): void {
 }
 
 function closeMeetingDialogs(): void {
+  pendingDeleteConflictItem = null;
+  pendingSummaryDraftId = null;
   const dialogIds = [
     "addBoardDialog",
     "reportDialog",
@@ -2329,6 +2332,7 @@ function clearMeetingDisplayState(): void {
   editingBoardItemId = null;
   editingBoardItemVersion = null;
   pendingDeleteConflictItem = null;
+  pendingSummaryDraftId = null;
   const heard = document.getElementById("userHeardText");
   if (heard) {
     heard.hidden = true;
@@ -2418,6 +2422,7 @@ async function selectMeeting(meetingId: string): Promise<void> {
   editingBoardItemId = null;
   editingBoardItemVersion = null;
   pendingDeleteConflictItem = null;
+  pendingSummaryDraftId = null;
 
   const detail = await apiJson<{
     meeting: MeetingSummaryInfo;
@@ -3563,7 +3568,10 @@ function bindEvents(): void {
     }
   };
 
-  const executeSummarizeMeeting = async (forceComplete = false): Promise<void> => {
+  const executeSummarizeMeeting = async (
+    forceComplete = false,
+    confirmedDraftId: string | null = null,
+  ): Promise<void> => {
     if (!currentMeetingId || isCurrentMeetingLocked()) return;
     const sessionToken = meetingSession.currentToken;
     const targetMeetingId = currentMeetingId;
@@ -3602,11 +3610,13 @@ function bindEvents(): void {
           facilitator_id: currentAnnouncerPreset,
           speaker_id: getCurrentVoiceSpeakerId(),
           force_complete: forceComplete,
+          draft_id: forceComplete ? confirmedDraftId : null,
         }),
       });
 
       if (!meetingSession.isCurrent(sessionToken, targetMeetingId)) return;
 
+      pendingSummaryDraftId = null;
       const omissionDlg = document.getElementById(
         "summarizeOmissionDialog",
       ) as HTMLDialogElement | null;
@@ -3655,28 +3665,34 @@ function bindEvents(): void {
       avatar.setState("idle");
       applyMeetingEditableState();
       const hold = resolveSummarizeHoldError(err);
-      if (hold.isOmissionHold) {
+      if (hold.isOmissionHold || hold.isDraftStaleHold) {
+        pendingSummaryDraftId = hold.draftId;
         openSummarizeOmissionModal(
           hold.toastMessage,
           hold.suspectedOmissions,
           hold.draftNextActions,
         );
+      } else {
+        pendingSummaryDraftId = null;
       }
       showToast(hold.toastMessage, "error", 7000);
     }
   };
 
   $<HTMLButtonElement>("summarizeBtn").addEventListener("click", async () => {
-    await executeSummarizeMeeting(false);
+    pendingSummaryDraftId = null;
+    await executeSummarizeMeeting(false, null);
   });
 
   const summarizeOmissionDialog = $<HTMLDialogElement>("summarizeOmissionDialog");
   $<HTMLButtonElement>("cancelForceSummarizeBtn").addEventListener("click", () => {
+    pendingSummaryDraftId = null;
     summarizeOmissionDialog.close();
   });
   $<HTMLButtonElement>("confirmForceSummarizeBtn").addEventListener("click", async () => {
+    const draftIdToConfirm = pendingSummaryDraftId;
     summarizeOmissionDialog.close();
-    await executeSummarizeMeeting(true);
+    await executeSummarizeMeeting(true, draftIdToConfirm);
   });
 
   // MDL-01: ボード手動追加・編集モーダル & MDL-05: 削除競合再確認モーダル

@@ -1252,11 +1252,21 @@ def sync_board_from_scribe(
     return get_meeting_detail(meeting_id)["board"]
 
 
+MAX_EXPECTED_VERSION = 9223372036854775807
+
+
 def _validate_expected_version(expected_version: int | None, *, action_label: str) -> int:
     if expected_version is None:
         raise ValueError(f"既存項目の{action_label}には expected_version の指定が必要です。")
-    if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
-        raise ValueError("expected_version は 1 以上の整数で指定してください。")
+    if (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 1
+        or expected_version > MAX_EXPECTED_VERSION
+    ):
+        raise ValueError(
+            f"expected_version は 1〜{MAX_EXPECTED_VERSION} の整数で指定してください。"
+        )
     return expected_version
 
 

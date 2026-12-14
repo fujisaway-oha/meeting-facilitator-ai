@@ -1496,30 +1496,37 @@ def _resolve_summarizer_limits() -> dict[str, int]:
 _GENERIC_ACTION_OWNERS: frozenset[str] = frozenset(
     {"参加者", "全員", "全体", "担当", "担当者", "対象", "未定", "未決", "なし", "特になし", "各自"}
 )
-_GENERIC_ACTION_TASK_WORDS: frozenset[str] = frozenset(
+_ACTION_META_STOPWORDS: frozenset[str] = frozenset(
     {
         "担当",
         "担当者",
         "期限",
         "目安",
-        "対応",
-        "実施",
-        "提出",
-        "共有",
-        "確認",
-        "作成",
-        "構築",
-        "報告",
         "予定",
         "完了",
         "作業",
-        "連絡",
-        "調整",
-        "準備",
-        "検討",
-        "送付",
+        "対応",
         "進行",
+        "まで",
+        "までに",
     }
+)
+_ACTION_VERB_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"共有", "配布", "送付", "提示", "展開"}),
+    frozenset({"提出", "納品", "送付", "共有"}),
+    frozenset({"作成", "設計", "用意", "準備", "整理"}),
+    frozenset({"構築", "整備", "準備", "セットアップ"}),
+    frozenset({"報告", "連絡", "共有"}),
+    frozenset({"実施", "実行", "開催", "検証", "テスト"}),
+    frozenset({"確認", "チェック", "精査", "レビュー"}),
+    frozenset({"調整", "相談", "合意", "依頼"}),
+    frozenset({"修正", "更新", "変更", "反映"}),
+    frozenset({"公開", "リリース", "反映"}),
+    frozenset({"廃止", "削除", "中止", "撤回", "却下", "見送り"}),
+)
+_ALL_ACTION_VERBS: frozenset[str] = frozenset().union(*_ACTION_VERB_GROUPS)
+_DESTRUCTIVE_ACTION_VERBS: frozenset[str] = frozenset(
+    {"廃止", "削除", "中止", "撤回", "却下", "見送り"}
 )
 
 
@@ -1907,36 +1914,171 @@ def _extract_action_owner(text: str) -> str | None:
     return None
 
 
-def _extract_action_task_tokens(text: str, owner: str | None) -> set[str]:
+def _extract_all_action_owners(text: str) -> set[str]:
+    owners: set[str] = set()
+    for m in re.finditer(r"【([^】]{1,24})】", text):
+        for part in re.split(r"[/／・、,，\s]+", m.group(1)):
+            cleaned = _clean_owner_candidate(part)
+            if cleaned:
+                owners.add(cleaned)
+
+    for m in re.finditer(r"担当(?:者)?\s*[:：はが]\s*([^\s、。/／（()）]{1,16})", text):
+        cleaned_raw = re.sub(r"(?:で|が|は|にて)$", "", m.group(1))
+        cleaned = _clean_owner_candidate(cleaned_raw)
+        if cleaned:
+            owners.add(cleaned)
+
+    for m in re.finditer(
+        r"(?:^|[、。・,，\s/／])([一-龥ァ-ヶーA-Za-z]{2,10})(?:さん|氏|様)?\s*[:：]",
+        text,
+    ):
+        cleaned = _clean_owner_candidate(m.group(1))
+        if cleaned:
+            owners.add(cleaned)
+    return owners
+
+
+def _extract_action_verbs(text: str) -> set[str]:
+    low = text.lower()
+    return {v for v in _ALL_ACTION_VERBS if v in low}
+
+
+def _verbs_compatible(expected_verbs: set[str], candidate_verbs: set[str]) -> bool:
+    if (candidate_verbs & _DESTRUCTIVE_ACTION_VERBS) - expected_verbs:
+        return False
+    if not expected_verbs:
+        return True
+    if expected_verbs & candidate_verbs:
+        return True
+    for group in _ACTION_VERB_GROUPS:
+        if (expected_verbs & group) and (candidate_verbs & group):
+            return True
+    return False
+
+
+def _strip_action_affixes(chunk: str) -> str:
+    cur = chunk
+    changed = True
+    strip_words = sorted(_ALL_ACTION_VERBS | _ACTION_META_STOPWORDS, key=len, reverse=True)
+    while changed and len(cur) >= 3:
+        changed = False
+        for word in strip_words:
+            if len(cur) > len(word) + 1 and cur.endswith(word):
+                cur = cur[: -len(word)]
+                changed = True
+                break
+            if len(cur) > len(word) + 1 and cur.startswith(word):
+                cur = cur[len(word) :]
+                changed = True
+                break
+    return cur
+
+
+def _extract_action_target_chunks(text: str, owner: str | None) -> list[str]:
     stripped = re.sub(r"【[^】]*】", " ", text)
+    stripped = re.sub(r"担当(?:者)?\s*[:：はが]\s*[^\s、。/／（()）]{1,16}", " ", stripped)
     stripped = re.sub(r"\d{4}\s*年", " ", stripped)
     stripped = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*日", " ", stripped)
     stripped = re.sub(r"(?<!\d)\d{1,2}/\d{1,2}(?!\d)", " ", stripped)
-    tokens = _extract_semantic_tokens(stripped)
-    excluded = set(_GENERIC_ACTION_TASK_WORDS)
+    stripped = re.sub(
+        r"(今週|来週|再来週|今月|来月|明日|明後日|本日|今日)(?:中|末|[月火水木金土日]曜(?:日)?)?",
+        " ",
+        stripped,
+    )
+    excluded = set(_ACTION_META_STOPWORDS) | set(_ALL_ACTION_VERBS) | set(_SEMANTIC_STOPWORDS)
     if owner:
         excluded.add(owner.lower())
         excluded.update(_extract_semantic_tokens(owner))
-    return {t for t in tokens if t not in excluded}
+
+    raw_phrases = re.findall(r"[ァ-ヶーA-Za-z0-9\u4e00-\u9fff]{2,}", stripped)
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for phrase in raw_phrases:
+        cleaned = _strip_action_affixes(phrase)
+        low = cleaned.lower()
+        if len(cleaned) < 2 or low in excluded:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            chunks.append(cleaned)
+    return chunks
+
+
+def _target_chunk_matches(expected_chunk: str, candidate_text: str) -> bool:
+    if expected_chunk in candidate_text:
+        return True
+    if len(expected_chunk) >= 5 and expected_chunk[-3:] in candidate_text:
+        return True
+    return False
+
+
+def _targets_compatible(expected_chunks: list[str], candidate_text: str) -> bool:
+    if not expected_chunks:
+        return True
+    if len(expected_chunks) == 1:
+        return _target_chunk_matches(expected_chunks[0], candidate_text)
+    return any(_target_chunk_matches(c, candidate_text) for c in expected_chunks)
+
+
+def _action_line_matches_expected(
+    *,
+    fa_text: str,
+    fa_dates: set[str],
+    expected_owner: str | None,
+    other_owners: set[str],
+    expected_deadlines: set[str],
+    expected_chunks: list[str],
+    expected_verbs: set[str],
+) -> bool:
+    line_owners = _extract_all_action_owners(fa_text)
+    if len(line_owners) > 1:
+        return False
+    if expected_owner:
+        if line_owners and line_owners != {expected_owner}:
+            return False
+        if expected_owner not in fa_text:
+            return False
+        if any(other in fa_text for other in other_owners if other not in expected_owner):
+            return False
+
+    if expected_deadlines and fa_dates != expected_deadlines:
+        return False
+
+    if not _targets_compatible(expected_chunks, fa_text):
+        return False
+
+    candidate_verbs = _extract_action_verbs(fa_text)
+    if not _verbs_compatible(expected_verbs, candidate_verbs):
+        return False
+
+    return True
 
 
 def _find_suspected_omitted_chunk_actions(
     chunk_digests: list[dict[str, Any]],
     final_actions: list[str],
 ) -> list[dict[str, str]]:
-    """区間要約で検出した担当・作業・期限の組み合わせが最終 next_actions に含まれているか照合する（#47）。"""
+    """区間要約で検出した担当・作業・期限の組み合わせが最終 next_actions に含まれているか1作業ごとに照合する（#47）。"""
     suspected: list[dict[str, str]] = []
     seen_norms: set[str] = set()
 
     prepared_finals = [
         {
-            "text": fa,
+            "text": fa.strip(),
             "dates": _normalize_action_date_tokens(fa),
-            "tokens": _extract_semantic_tokens(fa),
         }
         for fa in final_actions
         if isinstance(fa, str) and fa.strip()
     ]
+
+    known_owners: set[str] = set()
+    for chunk_entry in chunk_digests:
+        for raw_item in chunk_entry.get("action_items", []):
+            if isinstance(raw_item, str) and raw_item.strip():
+                known_owners.update(_extract_all_action_owners(raw_item))
+                single = _extract_action_owner(raw_item)
+                if single:
+                    known_owners.add(single)
 
     for chunk_entry in chunk_digests:
         label = str(chunk_entry.get("label") or f"パート {chunk_entry.get('part', '?')}")
@@ -1951,25 +2093,24 @@ def _find_suspected_omitted_chunk_actions(
 
             owner = _extract_action_owner(action_item)
             deadlines = _normalize_action_date_tokens(action_item)
-            task_tokens = _extract_action_task_tokens(action_item, owner)
-            if not owner and not deadlines and not task_tokens:
+            target_chunks = _extract_action_target_chunks(action_item, owner)
+            expected_verbs = _extract_action_verbs(action_item)
+            if not owner and not deadlines and not target_chunks:
                 continue
 
-            matched = False
-            for pf in prepared_finals:
-                fa_text = pf["text"]
-                if owner and owner not in fa_text:
-                    continue
-                if deadlines and not all(
-                    (d in pf["dates"] or d in fa_text) for d in deadlines
-                ):
-                    continue
-                if task_tokens and not _tokens_overlap(
-                    action_item, task_tokens, fa_text, pf["tokens"]
-                ):
-                    continue
-                matched = True
-                break
+            other_owners = {o for o in known_owners if o != owner}
+            matched = any(
+                _action_line_matches_expected(
+                    fa_text=pf["text"],
+                    fa_dates=pf["dates"],
+                    expected_owner=owner,
+                    other_owners=other_owners,
+                    expected_deadlines=deadlines,
+                    expected_chunks=target_chunks,
+                    expected_verbs=expected_verbs,
+                )
+                for pf in prepared_finals
+            )
 
             if not matched:
                 missing_parts: list[str] = []

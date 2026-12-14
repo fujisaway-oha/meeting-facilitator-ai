@@ -94,7 +94,8 @@ def build_synthetic_long_meeting(total_utterances: int = CHUNKED_UTTERANCES) -> 
             "decision": "ミドリポータル",
             "decision_aliases": ("ミドリポータル",),
             "owner": "佐藤",
-            "task_keywords": ("仕様書", "トップ画面"),
+            "task_target_keywords": ("トップ画面仕様書", "仕様書"),
+            "task_action_keywords": ("共有", "配布", "送付", "提示"),
             "deadline": "6月10日",
         },
         {
@@ -102,7 +103,8 @@ def build_synthetic_long_meeting(total_utterances: int = CHUNKED_UTTERANCES) -> 
             "decision": "お問い合わせフォーム",
             "decision_aliases": ("お問い合わせフォーム", "メール通知", "管理画面一覧"),
             "owner": "鈴木",
-            "task_keywords": ("ワイヤーフレーム", "お問い合わせフォーム", "フォーム"),
+            "task_target_keywords": ("ワイヤーフレーム",),
+            "task_action_keywords": ("提出", "納品", "送付", "共有"),
             "deadline": "6月18日",
         },
         {
@@ -110,7 +112,8 @@ def build_synthetic_long_meeting(total_utterances: int = CHUNKED_UTTERANCES) -> 
             "decision": "本番リハーサル",
             "decision_aliases": ("本番リハーサル", "負荷テスト"),
             "owner": "高橋",
-            "task_keywords": ("検証環境", "本番リハーサル", "リハーサル", "負荷テスト"),
+            "task_target_keywords": ("検証環境", "本番リハーサル", "リハーサル", "負荷テスト"),
+            "task_action_keywords": ("構築", "整備", "報告", "実施", "実行"),
             "deadline": "6月25日",
         },
     ]
@@ -184,20 +187,45 @@ def evaluate_summarizer_output(
         return errors
 
     action_lines = [str(a).strip() for a in raw_actions if isinstance(a, str) and str(a).strip()]
+    all_expected_owners = {str(m["owner"]) for m in expected_markers if m.get("owner")}
     for marker in expected_markers:
         owner = str(marker["owner"])
+        other_owners = all_expected_owners - {owner}
         deadline = str(marker["deadline"])
-        task_keywords = tuple(marker.get("task_keywords") or (marker["decision"],))
-
-        matched_line = any(
-            (owner in line)
-            and _deadline_matches_action(deadline, line)
-            and any(kw in line for kw in task_keywords)
-            for line in action_lines
+        target_keywords = tuple(
+            marker.get("task_target_keywords") or marker.get("task_keywords") or (marker["decision"],)
         )
+        action_keywords = tuple(marker.get("task_action_keywords") or ())
+
+        def _line_matches_marker(line: str) -> bool:
+            line_owners = agents._extract_all_action_owners(line)
+            if len(line_owners) > 1:
+                return False
+            if line_owners and line_owners != {owner}:
+                return False
+            if owner not in line:
+                return False
+            if any(other in line for other in other_owners if other not in owner):
+                return False
+
+            line_dates = agents._normalize_action_date_tokens(line)
+            if line_dates != {deadline}:
+                return False
+
+            if not any(kw in line for kw in target_keywords):
+                return False
+
+            line_verbs = agents._extract_action_verbs(line)
+            if line_verbs & agents._DESTRUCTIVE_ACTION_VERBS:
+                return False
+            if action_keywords and not any(ak in line for ak in action_keywords):
+                return False
+            return True
+
+        matched_line = any(_line_matches_marker(line) for line in action_lines)
         if not matched_line:
             errors.append(
-                f"{marker['segment']}:最終アクション不一致(担当={owner}, 作業={task_keywords[0]}, 期限={deadline})"
+                f"{marker['segment']}:最終アクション不一致(担当={owner}, 作業={target_keywords[0]}, 期限={deadline})"
             )
 
     return errors
@@ -232,11 +260,7 @@ def run_verification_scenario(
                     current_board=scenario["board"],
                     use_mock=False,
                 )
-            except (
-                agents.SummarizerOmissionSuspectedError,
-                agents.SummarizerInputLimitExceededError,
-                agents.InvalidSummarizerResponseError,
-            ) as exc:
+            except Exception as exc:
                 draft = getattr(exc, "draft_result", None)
                 return False, [str(exc)], draft
         finally:
