@@ -20,12 +20,12 @@ Docker Composeにより、**手元のMac・一般的な検証用PC・本番のNV
 ## 主な機能（Beta v0.5 実装済み）
 
 * **環境分離型パスコード認証 ＆ セキュリティ保護**：ローカル検証（`APP_ENV=local`・`127.0.0.1` 限定・乱数署名鍵自動生成）と LAN 共同利用（`APP_ENV=lan`・環境固有パスコード＋32文字以上署名鍵必須・Caddy HTTPS 経由・`Secure` 付き `HttpOnly` Cookie）を分離（Same-Origin検証・セキュリティヘッダ付与）
-* **ローカル音声認識（耳）＆ 呼びかけ応答モード**：マイク録音データをコンテナ内の `faster-whisper`（VADフィルタ・ファシリテーター名ヒント付）で文字起こし。通常会話は裏側の非同期書記キューで4分類の議事ボード（決定事項／クライアント要望／素材待ち／未決定事項）へ自動記録し、名前呼びかけや進行指示（「次の議題へ」「5分延長して」「会議を締めて」等）にのみ音声返答する応答モード（名前呼びかけのみ／呼びかけ＋依頼／常時応答）を切替可能
+* **ローカル音声認識（耳）＆ 呼びかけ応答モード**：マイク録音データをコンテナ内の `faster-whisper`（VADフィルタ・ファシリテーター名ヒント付）で文字起こし。通常会話は裏側の非同期書記キューで4配列差分スキーマ（`add`/`move`/`update`/`remove`）として4分類の議事ボード（決定事項／クライアント要望／素材待ち／未決定事項）へ自動記録し、名前呼びかけや進行指示（「次の議題へ」「5分延長して」「会議を締めて」等）にのみ音声返答する応答モード（名前呼びかけのみ／呼びかけ＋依頼／常時応答）を切替可能
 * **3名のファシリテーターペルソナ ＆ ハイブリッドアバター**：進行スタイルの異なる3名の女性アナウンサー（日向・朝倉・水瀬）を切替可能。`VOICEVOX Engine` コンテナで自然な日本語音声を生成し、`AvatarRenderer` 抽象インターフェース経由で標準の **2.5D 女性アナウンサー**（Web Audio API連動リップシンク・瞬き・状態モーション対応）をはじめ、VRM 3Dモデル・ビルトイン Three.js 3Dモデル・ループ動画（`idle.mp4` / `talk.mp4`）・軽量2D SVGへ切替再生
 * **アジェンダ管理 ＆ 自動タイムキーパー**：議題ごとの配分時間・ゴール設定、開始／次へ／一時停止／延長操作に対応。残り時間警告・時間超過を自動検知して音声で進行を促し、WebSocketで画面全体へリアルタイム同期
 * **自己音声エコー抑止ゲート**：AI発話中および再生終了後500msはマイク録音を自動遮断し、スピーカー音の回り込みを防止
-* **SQLite (WAL) 永続化・競合保護・再起動復元 ＆ 次回課題引き継ぎ**：案件・会議履歴・発言ログ・書記ジョブ状態を `./data/app.db` に永続化し、プロセス再起動後の未処理／失敗書記を復元。手動編集の楽観ロック保護（項目版数照合）および前回会議からの未解決項目自動引き継ぎに対応し、会議終了時には進行実績・ネクストアクション付きのMarkdown議事録を確定保存（長文ログ時は自動で分割要約を実施）
-* **マルチLLM設定基盤 ＆ 動作モード表示**：[models.yaml](config/models.yaml) の標準3モデル構成（進行 `llama3.1:latest`・書記 `qwen2.5:14b`・まとめ `gemma3:12b`）で役割別推論を実行。設定不備の検知通知や「自動／Ollama固定／デモモード固定」の状態表示に対応（Ollama未接続PCでも内蔵デモモードで一通り実演可能）
+* **SQLite (WAL) 永続化・競合保護・再起動復元 ＆ 次回課題引き継ぎ**：案件・会議履歴・発言ログ・書記ジョブ状態を `./data/app.db` に永続化し、ボード反映と完了記録を同一トランザクションで処理して再起動後の未処理／失敗書記を復元。更新・削除双方の厳格楽観ロック保護（`expected_version` 必須照合）および前回会議からの未解決項目自動引き継ぎに対応し、会議終了時には入力上限ガード・アクション漏れ検知・下書き一致確認付きのMarkdown議事録を確定保存（長文ログ時は自動で分割要約を実施）
+* **マルチLLM設定基盤 ＆ 動作モード表示**：[models.yaml](config/models.yaml) の標準3モデル構成（進行 `llama3.1:latest`・書記 `qwen2.5:14b`・まとめ `gemma3:12b`）で役割別推論を実行。必須項目および数値範囲の不備検知通知や「自動／Ollama固定／デモモード固定」の状態表示に対応（Ollama未接続PCでも内蔵デモモードで一通り実演可能）
 
 ---
 
@@ -154,8 +154,8 @@ LAN_ALLOWED_CIDRS=192.168.10.0/24  # 許可するLANのCIDR（未指定時は pr
 docker compose -f compose.yaml -f compose.gpu.yaml -f compose.lan.yaml up -d --build
 ```
 
-3. **ルート証明書の配布・信頼と動作確認**:
-   Caddy の内部 CA（秘密鍵を含む保存領域は専用ボリューム `caddy_data` に分離されており、`app` コンテナからは参照できません）から公開ルート証明書のみを書き出し、参加者の端末（Windows / macOS / iPadOS・iOS / Android）へ信頼済みルート証明書として登録してから `https://<LAN_HOST>` にアクセスします。詳細な端末別の信頼手順・既存環境からの CA 引き継ぎ手順は [docs/linux-setup.md](docs/linux-setup.md) を参照してください。
+3. **ルート証明書の配布・信頼とセキュリティ／実音声動作確認**:
+   Caddy の内部 CA（秘密鍵を含む保存領域は専用ボリューム `caddy_data` に分離されており、`app` コンテナからは参照できません）から公開ルート証明書のみを書き出し、参加者の端末（Windows / macOS / iPadOS・iOS / Android）へ信頼済みルート証明書として登録してから `https://<LAN_HOST>` にアクセスします。参加端末から内部サービス（Ollama `11434` / FastAPI `8000` / VOICEVOX `50021`）へ直接接続させないためのファイアウォール設定・確認手順、GB10 での GPU Whisper 実音声確認手順、端末別の信頼手順および既存環境からの CA 引き継ぎ手順は [docs/linux-setup.md](docs/linux-setup.md) を参照してください。
 
 ```bash
 docker compose -f compose.yaml -f compose.lan.yaml cp \
@@ -190,7 +190,8 @@ OLLAMA_KEEP_ALIVE=-1
 
 ## ドキュメント
 
-* [handover.md](docs/handover.md)：開発引き継ぎ書 ＆ 開発ルール（`main` 起点運用規約）
-* [linux-setup.md](docs/linux-setup.md)：Linux（Ubuntu / WSL2）Docker ＋ Ollama 導入手順
+* [handover.md](docs/handover.md)：開発引き継ぎ書 ＆ 開発ルール（`main` 起点運用規約・プレリリース前確認事項）
+* [linux-setup.md](docs/linux-setup.md)：Linux（Ubuntu / WSL2 / GB10）Docker ＋ Ollama 導入手順（GPU・LAN HTTPS・ファイアウォール確認含む）
 * [project-plan.md](docs/project-plan.md)：開発計画書（実用検証フェーズ Beta v0.5 評価方針・モデル構成）
-* [requirements.md](docs/requirements.md)：技術要件定義書（Beta v0.5 アーキテクチャ・DB・API仕様）
+* [requirements.md](docs/requirements.md)：技術要件定義書（Beta v0.5 アーキテクチャ・認証・DB・API仕様）
+* [ui-ux-improvement-plan.md](docs/ui-ux-improvement-plan.md)：UI/UX・機能改善計画書（Beta v0.5 実装完了アーカイブ）

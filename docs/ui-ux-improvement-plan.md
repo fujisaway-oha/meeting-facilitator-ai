@@ -1,6 +1,9 @@
-# UI/UX・機能改善計画書（実機検証フィードバック）
+# UI/UX・機能改善計画書（実機検証フィードバック / Beta v0.5 実装完了アーカイブ）
 
-本書は、`develop` ブランチのローカル実機検証（Docker Compose＋モック動作モード＋ブラウザ確認）およびコードレビューを通じて洗い出された、画面遷移・UI/UX・機能面の改善事項をまとめたものです。
+> [!NOTE]
+> **実装完了済みアーカイブ**: 本書（Phase A〜C）に挙げた UI/UX・機能改善項目は、すべて **Beta v0.5（`main` ブランチ）にて実装完了済み** です。現在の最新仕様・評価基準・運用ルールについては [技術要件定義書](requirements.md)・[開発計画書](project-plan.md)・[開発引き継ぎ書](handover.md) を参照してください。
+
+本書は、`develop` ブランチ（当時、現在は `main` 起点運用へ移行済み）のローカル実機検証（Docker Compose＋モック動作モード＋ブラウザ確認）およびコードレビューを通じて洗い出された、画面遷移・UI/UX・機能面の改善事項をまとめた記録です。
 
 ---
 
@@ -78,8 +81,8 @@
 ## 4. 機能・コード面の改善事項
 
 1. **議事ボード項目の編集・削除・ロック解除UIの実装**
-   * バックエンドには `PATCH /api/meetings/{id}/board-items` と `DELETE /api/meetings/{id}/board-items/{item_id}` が実装済み（[main.py](file:///Users/yasuyuki/Projects/meeting-facilitator-ai/backend/main.py#L422-L441)）。
-   * フロントエンドの `renderBoardCard`（[main.ts](file:///Users/yasuyuki/Projects/meeting-facilitator-ai/frontend/src/main.ts#L118-L145)）に編集・削除・ロック切替ボタンを追加し、画面から直接修正できるようにする。
+   * バックエンドには `PATCH /api/meetings/{id}/board-items` と `DELETE /api/meetings/{id}/board-items/{item_id}` が実装済み（[backend/main.py](../backend/main.py)）。
+   * フロントエンドの `renderBoardCard`（[frontend/src/main.ts](../frontend/src/main.ts)）に編集・削除・ロック切替ボタンを追加し、画面から直接修正できるようにする（現行実装では `expected_version` による楽観ロック保護付き）。
 2. **WebSocket イベントの完全活用によるリアルタイム同期**
    * `ws.onmessage` が現在 `board.updated` と `avatar.state` のみ処理しているため、バックエンドが配信している `utterance.created` や `facilitator.speak` もハンドリングする。これにより発言毎の `selectMeeting()` 全件再取得を削減し、別PC閲覧画面とのリアルタイム同期を実現する。
 3. **フォーム送信時のエラーハンドリング ＆ トースト通知化**
@@ -88,14 +91,14 @@
 4. **VOICEVOX 音声キャッシュのクリーンアップ**
    * `data/audio_cache/*.wav` が自動削除されず蓄積するため、起動時や会議終了時に古いキャッシュ（例：24時間以上前）を削除する処理を追加する。
 5. **デモモード（モック）のキーワード分類改善**
-   * `_mock_scribe`（[agents.py](file:///Users/yasuyuki/Projects/meeting-facilitator-ai/backend/agents.py#L355-L371)）で疑問文（`?`、「教えてください」等）や進行指示（「締めてください」等）が誤って「決定事項」「クライアント要望」に入らないよう除外ルールを追加する。
+   * `_mock_scribe`（[backend/agents.py](../backend/agents.py)）で疑問文（`?`、「教えてください」等）や進行指示（「締めてください」等）が誤って「決定事項」「クライアント要望」に入らないよう除外ルールを追加する。
 
 ---
 
-## 5. 推奨実装順序
+## 5. 実装順序と対応状況
 
-| フェーズ | 対象項目 | 狙い |
-| :--- | :--- | :--- |
-| **Phase A** | 下部レイアウト修正（文字起こし左移動・重なり解消）、モーダルスクロール・折り返し修正 | 会議室モニターでの視認性・レイアウト崩れを即座に解消 |
-| **Phase B** | 会議ロビー画面の新設（新規会議開始＋進行中/過去会議一覧・再開・議事録閲覧）、完了済みガード | 会議の開始〜再開〜振り返りの画面遷移を確立 |
-| **Phase C** | ボード項目の編集・削除UI接続、WebSocket同期改善、トースト通知、キャッシュ掃除・モック調整 | 実運用に向けた操作性・保守性の底上げ |
+| フェーズ | 対象項目 | 狙い | ステータス |
+| :--- | :--- | :--- | :--- |
+| **Phase A** | 下部レイアウト修正（文字起こし左移動・重なり解消）、モーダルスクロール・折り返し修正 | 会議室モニターでの視認性・レイアウト崩れを即座に解消 | ✅ 実装済み（Beta v0.5） |
+| **Phase B** | 会議ロビー画面の新設（新規会議開始＋進行中/過去会議一覧・再開・議事録閲覧）、完了済みガード | 会議の開始〜再開〜振り返りの画面遷移を確立 | ✅ 実装済み（Beta v0.5） |
+| **Phase C** | ボード項目の編集・削除UI接続、WebSocket同期改善、トースト通知、キャッシュ掃除・モック調整 | 実運用に向けた操作性・保守性の底上げ | ✅ 実装済み（Beta v0.5） |
