@@ -218,9 +218,11 @@ def evaluate_summarizer_output(
                 return False
 
             line_verbs = agents._extract_action_verbs(line)
-            if line_verbs & agents._DESTRUCTIVE_ACTION_VERBS:
+            if agents._extract_predicate_destructive_verbs(line):
                 return False
-            if agents._is_action_negated(line, line_verbs):
+            if agents._is_action_negated(
+                line, set(action_keywords) if action_keywords else line_verbs
+            ):
                 return False
             if action_keywords and not any(ak in line for ak in action_keywords):
                 return False

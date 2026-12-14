@@ -1914,13 +1914,151 @@ def _extract_action_owner(text: str) -> str | None:
     return None
 
 
-_ACTION_NEGATION_RE = re.compile(
+_ACTION_SCOPE_BRIDGE_RE = (
     r"(?:"
-    r"しない|しません|せず|せずに|行わない|行いません|やらない|やりません|"
-    r"実施しない|対応しない|提出しない|共有しない|"
-    r"見送[りるった]|中止|取り[や止]め|キャンセル|廃止|削除|撤回|却下|不要|不可|禁止"
+    r"する(?:の|こと|予定|つもり)?"
+    r"|して(?:は|も)?"
+    r"|の?(?:件|予定|作業|対応|実施)"
+    r")?"
+    r"(?:\s*(?:[をはもがの]|について(?:は|も)?|に関して(?:は|も)?))?"
+    r"(?:\s*(?:今回|一旦|いったん|今後|当面|原則|すべて|全て|完全に|全面的に|一切|全く|まったく|やはり|やっぱり|結局|既に|すでに|もう|特段|特に)(?:[はも])?)*"
+    r"\s*"
+)
+_ACTION_NEGATION_AFTER_VERB_RE = re.compile(
+    r"^"
+    + _ACTION_SCOPE_BRIDGE_RE
+    + r"(?:"
+    r"しない|しません|せず|せずに|しないで|"
+    r"しなくて(?:も)?(?:よい|いい|良い|問題ない|構わない|かまわない|大丈夫|済む|すむ|OK|ok)|"
+    r"する必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"行わない|行いません|行わず|やらない|やりません|やらず|"
+    r"実施しない|実施しません|対応しない|対応しません|"
+    r"できな(?:い|く)|できません|できかね|"
+    r"不要|無用|必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"なし|無し|不可|禁止|"
+    r"取り?消[しすさっ]|取り?消し|取消|キャンセル|"
+    r"取り?[や止]め|中止|見送[りるらっ]|見送り|見合わ[せす]|"
+    r"撤回|却下|廃止|削除|白紙|保留|断念|除外|割愛|スキップ|省略|先送り|延期|凍結|"
+    r"やめ[るたて]|辞め[るたて]|止め[るたて]"
     r")"
 )
+_OBLIGATION_DOUBLE_NEG_FOLLOW_RE = re.compile(
+    r"^と(?:いけない|いけません|だめ|ダメ|いかん|まずい)"
+)
+_ADNOMINAL_AFTER_NEG_RE = re.compile(
+    r"^(?:(?:な|の|した|された)[一-龥ァ-ヶーA-Za-z]|済み)"
+)
+_OBLIGATION_DOUBLE_NEG_END_RE = re.compile(
+    r"(?:なければ|なくては|ないと|なきゃ|ねば)"
+    r"(?:ならない|なりません|いけない|いけません|だめ|ダメ|いかん|まずい)"
+    r"(?:\s*(?:こと|予定|方針|です|だ))?$"
+)
+_PREDICATE_TAIL_RE = (
+    r"(?:\s*(?:こと(?:にした|になった|とする|とした|にする|です|だ)?|"
+    r"予定|方針|方向|判断|決定|見込み|扱い|です|だ))?$"
+)
+_PREDICATE_NEGATION_END_RE = re.compile(
+    r"(?:"
+    r"しない|しません|せず|せずに|しないで|"
+    r"行わない|行いません|行わず|やらない|やりません|やらず|"
+    r"実施しない|実施しません|対応しない|対応しません|"
+    r"できない|できません|できかねる|できかねます|"
+    r"(?<![少危幼切拙儚汚必題])[一-龥][ぁ-ん]{0,2}(?:ない|ません|ず|ずに)|"
+    r"なくて(?:も)?(?:よい|いい|良い|問題ない|構わない|かまわない|大丈夫|済む|すむ|OK|ok)|"
+    r"必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"(?:予定|つもり|見込み)(?:は|が|も)?(?:ない|なし|無し|ありません)"
+    r")"
+    + _PREDICATE_TAIL_RE
+)
+_PREDICATE_CANCELLATION_END_RE = re.compile(
+    r"(?:"
+    r"取り?消[しすさっ](?:た|ます|ました|れ(?:る|た|ます|ました))?|"
+    r"取り?消し|取消|キャンセル|"
+    r"取り?[や止]め(?:る|た|ます|ました|られ(?:る|た|ます|ました))?|"
+    r"中止|見送[りるらっ](?:た|ます|ました|れ(?:る|た|ます|ました))?|見送り|"
+    r"見合わ[せす](?:る|た|ます|ました)?|"
+    r"撤回|却下|白紙|保留|断念|先送り|延期|凍結|"
+    r"やめ(?:る|た|ます|ました)|辞め(?:る|た|ます|ました)|止め(?:る|た|ます|ました)|"
+    r"不要|無用|不可|禁止|なし|無し"
+    r")"
+    r"(?:する|します|した|しました|され(?:る|た|ます|ました)|"
+    r"とする|とした|にする|にした|となる|となった|になった|になる|"
+    r"予定|方針|決定|判断|扱い|です|だ)?$"
+)
+_CANCELLATION_TAG_RE = re.compile(
+    r"^(?:(?:状態|対応|予定|ステータス)[:：]\s*)?"
+    r"(?:中止|取り?消し|取消|キャンセル|取り?[や止]め|見送[りる]?|"
+    r"不要|無用|撤回|却下|廃止|白紙|無効|対象外|"
+    r"実施しない|行わない|やらない|対応しない|共有しない|提出しない|なし|無し|不可|禁止)"
+    r"(?:済み|予定|決定)?$"
+)
+_TRAILING_DEADLINE_OUTSIDE_PARENS_RE = re.compile(
+    r"(?:\s*(?:期限|締切|〆切|納期)?[:：]?\s*"
+    r"(?:\d{4}\s*年\s*)?"
+    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*日|(?<!\d)\d{1,2}/\d{1,2}(?!\d)|"
+    r"(?:今週|来週|再来週|今月|来月|明日|明後日|本日|今日)(?:中|末|[月火水木金土日]曜(?:日)?)?)"
+    r"(?:まで|までに)?\s*)+$"
+)
+_PREDICATE_DESTRUCTIVE_MAP: tuple[tuple[str, str], ...] = (
+    ("廃止", "廃止"),
+    ("削除", "削除"),
+    ("中止", "中止"),
+    ("撤回", "撤回"),
+    ("却下", "却下"),
+    ("見送り", "見送り"),
+    ("見送る", "見送り"),
+    ("見送った", "見送り"),
+    ("見送られ", "見送り"),
+)
+_PREDICATE_DESTRUCTIVE_SUFFIX_RE = re.compile(
+    r"^(?:る|た|ます|ました|"
+    r"(?:こと(?:にした|になった|とする|とした|にする)|"
+    r"する|します|した|しました|しない|しません|せず|"
+    r"され(?:る|た|ます|ました)|"
+    r"とする|とした|にする|にした|となる|となった|になった|になる|"
+    r"を決定|を決めた|予定|方針|決定|判断|扱い|です|だ))?$"
+)
+
+
+def _extract_action_core_clause(text: str) -> str:
+    """担当者・括弧・末尾期限・句読点を除き、主述語が末尾に来る本文を取り出す。"""
+    core = re.sub(r"【[^】]*】", " ", text)
+    core = re.sub(r"（[^）]*）", " ", core)
+    core = re.sub(r"\([^)]*\)", " ", core)
+    while True:
+        prev = core
+        core = core.strip().rstrip("。、.,!！?？:：;；・")
+        core = _TRAILING_DEADLINE_OUTSIDE_PARENS_RE.sub("", core)
+        core = core.strip().rstrip("。、.,!！?？:：;；・")
+        if core == prev:
+            break
+    return re.sub(r"\s+", " ", core).strip()
+
+
+def _has_cancellation_tag(text: str) -> bool:
+    """【中止】【取消】（取り消し）（不要）等、括弧内の単独取消タグのみを検知する。"""
+    for m in re.finditer(r"【([^】]+)】|（([^）]+)）|\(([^)]+)\)", text):
+        raw_tag = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not raw_tag:
+            continue
+        for part in re.split(r"[/／・,，\s]+", raw_tag):
+            if part and _CANCELLATION_TAG_RE.fullmatch(part.strip()):
+                return True
+    return False
+
+
+def _extract_predicate_destructive_verbs(text: str) -> set[str]:
+    """主述語位置（文末）が破壊的動作で終わる場合のみ抽出し、連体修飾内の語は無視する。"""
+    core = _extract_action_core_clause(text)
+    if not core:
+        return set()
+    found: set[str] = set()
+    for token, canonical in _PREDICATE_DESTRUCTIVE_MAP:
+        for m in re.finditer(re.escape(token), core):
+            if _PREDICATE_DESTRUCTIVE_SUFFIX_RE.fullmatch(core[m.end() :]):
+                found.add(canonical)
+                break
+    return found
 
 
 def _extract_all_action_owners(
@@ -1969,15 +2107,36 @@ def _extract_action_verbs(text: str) -> set[str]:
 
 
 def _is_action_negated(text: str, verbs: set[str] | None = None) -> bool:
-    body = re.sub(r"【[^】]*】", " ", text)
-    if _ACTION_NEGATION_RE.search(body):
+    if _has_cancellation_tag(text):
         return True
-    target_verbs = verbs if verbs is not None else _extract_action_verbs(body)
+    core = _extract_action_core_clause(text)
+    if not core:
+        return False
+
+    target_verbs = verbs if verbs is not None else _extract_action_verbs(core)
     for verb in target_verbs:
-        if re.search(
-            rf"{re.escape(verb)}(?:は|を|も|が|の)?(?:なし|無し|しない|しません|せず|不要|見送|中止|不可|禁止)",
-            body,
-        ):
+        escaped = re.escape(verb)
+        for m in re.finditer(rf"(?:未|非|不){escaped}", core):
+            after = core[m.end() :]
+            if not re.match(
+                r"^(?:(?:な|の|した)[一-龥ァ-ヶーA-Za-z]|(?:事項|項目|点|部分|箇所|資料|ファイル|作業|タスク))",
+                after,
+            ):
+                return True
+        for vm in re.finditer(escaped, core):
+            after = core[vm.end() :]
+            nm = _ACTION_NEGATION_AFTER_VERB_RE.match(after)
+            if not nm:
+                continue
+            rest = after[nm.end() :]
+            if _OBLIGATION_DOUBLE_NEG_FOLLOW_RE.match(rest):
+                continue
+            if _ADNOMINAL_AFTER_NEG_RE.match(rest):
+                continue
+            return True
+
+    if not _OBLIGATION_DOUBLE_NEG_END_RE.search(core):
+        if _PREDICATE_NEGATION_END_RE.search(core) or _PREDICATE_CANCELLATION_END_RE.search(core):
             return True
     return False
 
@@ -1990,11 +2149,26 @@ def _verbs_compatible(
     candidate_text: str = "",
 ) -> bool:
     if expected_text and candidate_text:
+        if expected_verbs:
+            related_groups = [g for g in _ACTION_VERB_GROUPS if expected_verbs & g]
+            relevant_candidate_verbs = {
+                cv
+                for cv in candidate_verbs
+                if cv in expected_verbs or any(cv in g for g in related_groups)
+            }
+            if not relevant_candidate_verbs:
+                relevant_candidate_verbs = expected_verbs
+        else:
+            relevant_candidate_verbs = candidate_verbs
         if _is_action_negated(expected_text, expected_verbs) != _is_action_negated(
-            candidate_text, candidate_verbs
+            candidate_text, relevant_candidate_verbs
         ):
             return False
-    if (candidate_verbs & _DESTRUCTIVE_ACTION_VERBS) - expected_verbs:
+        if _extract_predicate_destructive_verbs(candidate_text) - _extract_predicate_destructive_verbs(
+            expected_text
+        ):
+            return False
+    elif (candidate_verbs & _DESTRUCTIVE_ACTION_VERBS) - expected_verbs:
         return False
     if not expected_verbs:
         return True

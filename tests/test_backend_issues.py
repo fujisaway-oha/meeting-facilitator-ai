@@ -4216,12 +4216,36 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
             {"label": "パート 3/3", "action_items": ["【高橋】検証環境を構築して報告（6月25日）"]},
         ]
 
-        # 否定反転例: 「共有する→共有しない」「提出する→提出しない」「提出は不要」
+        # 否定反転例: 共有しない/共有しなくてよい/共有を取り消す/提出しない/提出は不要/提出しなくてよい/提出を取り消す/削除する
         negated_cases = [
             (
                 "佐藤",
                 [
                     "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "佐藤",
+                [
+                    "【佐藤】トップ画面仕様書を共有しなくてよい（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "佐藤",
+                [
+                    "【佐藤】トップ画面仕様書の共有を取り消す（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "佐藤",
+                [
+                    "【佐藤】共有予定のトップ画面仕様書を削除する（6月10日）",
                     "【鈴木】ワイヤーフレームを提出（6月18日）",
                     "【高橋】検証環境を構築して報告（6月25日）",
                 ],
@@ -4242,6 +4266,22 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
                     "【高橋】検証環境を構築して報告（6月25日）",
                 ],
             ),
+            (
+                "鈴木",
+                [
+                    "【佐藤】トップ画面仕様書を共有（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出しなくてよい（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
+            (
+                "鈴木",
+                [
+                    "【佐藤】トップ画面仕様書を共有（6月10日）",
+                    "【鈴木】ワイヤーフレームの提出を取り消す（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+            ),
         ]
         for expected_owner, candidate_actions in negated_cases:
             with self.subTest(expected_owner=expected_owner, actions=candidate_actions):
@@ -4251,58 +4291,83 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
                     msg=f"expected omission for {expected_owner}, got {omitted}",
                 )
 
-        # 意味が変わらない正常例（「共有する」「共有します」「提出する」「抜け漏れがないか確認」）
-        normal_actions = [
-            "【佐藤】トップ画面仕様書を共有します（6月10日）",
-            "【鈴木】ワイヤーフレームを提出する（6月18日）",
-            "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
-        ]
-        self.assertEqual(agents._find_suspected_omitted_chunk_actions(digests, normal_actions), [])
+        # 意味が変わらない正常例（連体修飾に「不要」「削除」を含む肯定共有、敬体、義務表現など）
+        for normal_actions in (
+            [
+                "【佐藤】不要な項目を削除したトップ画面仕様書を共有する（6月10日）",
+                "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                "【高橋】検証環境を構築して報告（6月25日）",
+            ],
+            [
+                "【佐藤】トップ画面仕様書を共有します（6月10日）",
+                "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
+            ],
+            [
+                "【佐藤】トップ画面仕様書を共有しなければならない（6月10日）",
+                "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                "【高橋】検証環境を構築して報告（6月25日）",
+            ],
+        ):
+            with self.subTest(normal_actions=normal_actions):
+                self.assertEqual(
+                    agents._find_suspected_omitted_chunk_actions(digests, normal_actions),
+                    [],
+                )
 
-        # api_summarize 経由でも「共有しない」は HTTP 409 で保留（active 維持）されること
+        # api_summarize 経由で160発言・固定LLM応答を使い、見逃し2例を含む否定反転が409保留・連体修飾肯定は200確定となること
         from tests import verify_long_meeting_summarizer as verifier
 
         scenario = verifier.build_synthetic_long_meeting(
             total_utterances=verifier.CHUNKED_UTTERANCES
         )
-        mid = self._new_meeting("否定文反転保留テスト")
-        for u in scenario["utterances"]:
-            db.add_utterance(mid, text=u["text"], speaker=u["speaker"], source="stt")
-        db.sync_board_from_scribe(
-            mid,
-            {
-                "decisions": [it["content"] for it in scenario["board"]["decisions"]],
-                "requests": [],
-                "waiting_materials": [],
-                "undecided": [],
-            },
-        )
 
-        def _fake_negated_ollama(meeting_id, role, messages, **kwargs):
-            user_c = messages[-1]["content"]
-            if "【対象区間】" in user_c:
-                decisions, actions = [], []
-                if "ミドリポータル" in user_c:
-                    decisions.append("ミドリポータルに決定")
-                    actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
-                if "お問い合わせフォーム" in user_c:
-                    decisions.append("お問い合わせフォーム2系統")
-                    actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
-                if "負荷テスト" in user_c:
-                    decisions.append("本番リハーサル実施")
-                    actions.append("【高橋】検証環境を構築して報告（6月25日）")
-                return ({"decisions": decisions, "action_items": actions, "key_points": ["要点"]}, "gemma3:12b")
-            return (
+        def _create_160_meeting(title: str) -> str:
+            mid = self._new_meeting(title)
+            for u in scenario["utterances"]:
+                db.add_utterance(mid, text=u["text"], speaker=u["speaker"], source="stt")
+            db.sync_board_from_scribe(
+                mid,
                 {
-                    "spoken_closing": "まとめます。",
-                    "next_actions": [
-                        "【佐藤】トップ画面仕様書を共有しない（6月10日）",
-                        "【鈴木】ワイヤーフレームを提出（6月18日）",
-                        "【高橋】検証環境を構築して報告（6月25日）",
-                    ],
+                    "decisions": [it["content"] for it in scenario["board"]["decisions"]],
+                    "requests": [],
+                    "waiting_materials": [],
+                    "undecided": [],
                 },
-                "gemma3:12b",
             )
+            return mid
+
+        def _make_fixed_ollama(sato_final_action: str):
+            def _fake_ollama(meeting_id, role, messages, **kwargs):
+                user_c = messages[-1]["content"]
+                if "【対象区間】" in user_c:
+                    decisions, actions = [], []
+                    if "ミドリポータル" in user_c:
+                        decisions.append("ミドリポータルに決定")
+                        actions.append("【佐藤】トップ画面仕様書を共有（6月10日）")
+                    if "お問い合わせフォーム" in user_c:
+                        decisions.append("お問い合わせフォーム2系統")
+                        actions.append("【鈴木】ワイヤーフレームを提出（6月18日）")
+                    if "負荷テスト" in user_c:
+                        decisions.append("本番リハーサル実施")
+                        actions.append("【高橋】検証環境を構築して報告（6月25日）")
+                    return (
+                        {"decisions": decisions, "action_items": actions, "key_points": ["要点"]},
+                        "gemma3:12b",
+                    )
+                return (
+                    {
+                        "spoken_closing": "まとめます。",
+                        "next_actions": [
+                            sato_final_action,
+                            "【鈴木】ワイヤーフレームを提出（6月18日）",
+                            "【高橋】検証環境を構築して報告（6月25日）",
+                        ],
+                    },
+                    "gemma3:12b",
+                )
+
+            return _fake_ollama
 
         try:
             import fastapi  # type: ignore  # noqa: F401
@@ -4315,19 +4380,45 @@ class TestIssue47InputBoundsAndOmissionHold(unittest.IsolatedAsyncioTestCase):
             from backend import main as backend_main
 
             try:
+                for hold_action in (
+                    "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                    "【佐藤】トップ画面仕様書を共有しなくてよい（6月10日）",
+                    "【佐藤】トップ画面仕様書の共有を取り消す（6月10日）",
+                ):
+                    with self.subTest(hold_action=hold_action):
+                        mid = _create_160_meeting(f"否定反転保留テスト:{hold_action}")
+                        with mock.patch.object(
+                            agents,
+                            "_call_ollama_json_with_retry",
+                            side_effect=_make_fixed_ollama(hold_action),
+                        ), mock.patch.object(
+                            backend_main.audio, "synthesize_voicevox", return_value=None
+                        ):
+                            res = await backend_main.api_summarize(
+                                mid,
+                                backend_main.SummarizeRequest(use_mock=False, force_complete=False),
+                            )
+                        self.assertEqual(res.status_code, 409)
+                        body = json.loads(res.body.decode("utf-8"))
+                        self.assertEqual(body["error_code"], "summarizer_omission_suspected")
+                        self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "active")
+
+                ok_mid = _create_160_meeting("連体修飾肯定確定テスト")
                 with mock.patch.object(
-                    agents, "_call_ollama_json_with_retry", side_effect=_fake_negated_ollama
+                    agents,
+                    "_call_ollama_json_with_retry",
+                    side_effect=_make_fixed_ollama(
+                        "【佐藤】不要な項目を削除したトップ画面仕様書を共有する（6月10日）"
+                    ),
                 ), mock.patch.object(
                     backend_main.audio, "synthesize_voicevox", return_value=None
                 ):
-                    res = await backend_main.api_summarize(
-                        mid,
+                    ok_res = await backend_main.api_summarize(
+                        ok_mid,
                         backend_main.SummarizeRequest(use_mock=False, force_complete=False),
                     )
-                self.assertEqual(res.status_code, 409)
-                body = json.loads(res.body.decode("utf-8"))
-                self.assertEqual(body["error_code"], "summarizer_omission_suspected")
-                self.assertEqual(db.get_meeting_detail(mid)["meeting"]["status"], "active")
+                self.assertTrue(ok_res["is_summary"])
+                self.assertEqual(db.get_meeting_detail(ok_mid)["meeting"]["status"], "completed")
             finally:
                 sys.modules.pop("backend.main", None)
 
@@ -4829,11 +4920,35 @@ class TestIssue55LongMeetingVerifier(unittest.TestCase):
             {"decisions": ["本番リハーサル・負荷テストを実施することに決定"], "action_items": []},
         ]
 
-        # 1. 「共有する→共有しない」「提出する→提出しない」はいずれも不合格
+        # 1. 「共有しない」「共有しなくてよい」「共有を取り消す」「提出しない」「削除する」はいずれも不合格
         for neg_actions, expected_seg in (
             (
                 [
                     "【佐藤】トップ画面仕様書を共有しない（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "冒頭",
+            ),
+            (
+                [
+                    "【佐藤】トップ画面仕様書を共有しなくてよい（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "冒頭",
+            ),
+            (
+                [
+                    "【佐藤】トップ画面仕様書の共有を取り消す（6月10日）",
+                    "【鈴木】ワイヤーフレームを提出（6月18日）",
+                    "【高橋】検証環境を構築して報告（6月25日）",
+                ],
+                "冒頭",
+            ),
+            (
+                [
+                    "【佐藤】共有予定のトップ画面仕様書を削除する（6月10日）",
                     "【鈴木】ワイヤーフレームを提出（6月18日）",
                     "【高橋】検証環境を構築して報告（6月25日）",
                 ],
@@ -4861,27 +4976,35 @@ class TestIssue55LongMeetingVerifier(unittest.TestCase):
                 markers,
                 expect_chunked=True,
             )
-            self.assertTrue(any(expected_seg in e for e in errs))
+            self.assertTrue(any(expected_seg in e for e in errs), msg=f"errs={errs}")
 
-        # 2. 【佐藤/設計】形式や意味の変わらない正常表現は合格
-        ok_errs = verifier.evaluate_summarizer_output(
-            {
-                "spoken_closing": "完了",
-                "next_actions": [
-                    "【佐藤/設計】トップ画面仕様書を共有します（6月10日）",
-                    "【鈴木】ワイヤーフレームを提出する（6月18日）",
-                    "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
-                ],
-                "summary_meta": {
-                    "chunked": True,
-                    "chunk_count": 3,
-                    "chunk_digests": valid_chunk_digests,
+        # 2. 【佐藤/設計】形式や連体修飾内に「不要」「削除」を含む肯定共有などの正常表現は合格
+        for ok_actions in (
+            [
+                "【佐藤/設計】トップ画面仕様書を共有します（6月10日）",
+                "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                "【高橋】抜け漏れがないか確認し検証環境を構築して報告（6月25日）",
+            ],
+            [
+                "【佐藤】不要な項目を削除したトップ画面仕様書を共有する（6月10日）",
+                "【鈴木】ワイヤーフレームを提出する（6月18日）",
+                "【高橋】検証環境を構築して報告（6月25日）",
+            ],
+        ):
+            ok_errs = verifier.evaluate_summarizer_output(
+                {
+                    "spoken_closing": "完了",
+                    "next_actions": ok_actions,
+                    "summary_meta": {
+                        "chunked": True,
+                        "chunk_count": 3,
+                        "chunk_digests": valid_chunk_digests,
+                    },
                 },
-            },
-            markers,
-            expect_chunked=True,
-        )
-        self.assertEqual(ok_errs, [])
+                markers,
+                expect_chunked=True,
+            )
+            self.assertEqual(ok_errs, [])
 
         # 3. 2人の担当者（佐藤・鈴木）が混在する誤答は引き続き不合格
         mixed_errs = verifier.evaluate_summarizer_output(
