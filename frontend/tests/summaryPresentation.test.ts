@@ -70,7 +70,9 @@ test("resolveSummarizeHoldError extracts suspected omissions and draft actions o
           reason: "担当「鈴木」・期限「6月18日」が確認できませんでした。",
         },
       ],
+      draft_id: "draft-123",
       draft_summary: {
+        draft_id: "draft-123",
         spoken_closing: "まとめます。",
         next_actions: ["【佐藤】トップ画面仕様書を共有（6月10日）"],
         markdown_report: "# 議事録",
@@ -79,11 +81,37 @@ test("resolveSummarizeHoldError extracts suspected omissions and draft actions o
   );
   const res = resolveSummarizeHoldError(omissionErr);
   assert.equal(res.isOmissionHold, true);
+  assert.equal(res.isDraftStaleHold, false);
   assert.equal(res.isInputLimitHold, false);
+  assert.equal(res.draftId, "draft-123");
   assert.equal(res.suspectedOmissions.length, 1);
   assert.equal(res.suspectedOmissions[0].action_item, "【鈴木】ワイヤーフレームを提出（6月18日）");
   assert.deepEqual(res.draftNextActions, ["【佐藤】トップ画面仕様書を共有（6月10日）"]);
   assert.equal(res.draftMarkdown, "# 議事録");
+
+  const staleErr = new ApiError(
+    "確認待ち中に会議内容または下書きが更新されたため、古い確定指示を無効にしました。",
+    409,
+    "summarizer_draft_stale",
+    {
+      detail: "確認待ち中に会議内容または下書きが更新されたため、古い確定指示を無効にしました。",
+      error_code: "summarizer_draft_stale",
+      draft_id: "draft-456",
+      suspected_omissions: [],
+      draft_summary: {
+        draft_id: "draft-456",
+        spoken_closing: "最新のまとめです。",
+        next_actions: ["【佐藤】トップ画面仕様書を共有（6月10日）", "【鈴木】ワイヤーフレームを提出（6月18日）"],
+        markdown_report: "# 最新議事録",
+      },
+    },
+  );
+  const resStale = resolveSummarizeHoldError(staleErr);
+  assert.equal(resStale.isOmissionHold, false);
+  assert.equal(resStale.isDraftStaleHold, true);
+  assert.equal(resStale.isInputLimitHold, false);
+  assert.equal(resStale.draftId, "draft-456");
+  assert.equal(resStale.draftNextActions.length, 2);
 
   const limitErr = new ApiError(
     "まとめ役への送信文字数が上限を超過しました。",
@@ -93,11 +121,15 @@ test("resolveSummarizeHoldError extracts suspected omissions and draft actions o
   );
   const resLimit = resolveSummarizeHoldError(limitErr);
   assert.equal(resLimit.isOmissionHold, false);
+  assert.equal(resLimit.isDraftStaleHold, false);
   assert.equal(resLimit.isInputLimitHold, true);
+  assert.equal(resLimit.draftId, null);
 
   const genericErr = new Error("Ollama 502");
   const resGeneric = resolveSummarizeHoldError(genericErr);
   assert.equal(resGeneric.isOmissionHold, false);
+  assert.equal(resGeneric.isDraftStaleHold, false);
   assert.equal(resGeneric.isInputLimitHold, false);
+  assert.equal(resGeneric.draftId, null);
   assert.equal(resGeneric.toastMessage, "Ollama 502");
 });

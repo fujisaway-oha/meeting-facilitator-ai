@@ -13,6 +13,10 @@ class InvalidSummarizerResponseError(RuntimeError):
     """まとめ役LLMの応答が必須項目（spoken_closing / next_actions）を満たさない場合のエラー（#42）。"""
 
 
+class InvalidScribeResponseError(RuntimeError):
+    """書記LLMの応答が必須4配列差分スキーマ（add/move/update/remove）を満たさない場合のエラー（#40）。"""
+
+
 class SummarizerInputLimitExceededError(RuntimeError):
     """分割・圧縮後もまとめ役LLMへの入力文字数が設定上限を超過し、確定を保留すべき場合のエラー（#47）。"""
 
@@ -131,6 +135,7 @@ def _call_ollama_json_with_retry(
     max_retries: int = 2,
     validator: Callable[[Any], Any] | None = None,
     options_override: dict[str, Any] | None = None,
+    retry_feedback_builder: Callable[[Any, Exception], list[dict[str, str]]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     model, temp, timeout, keep_alive = _resolve_agent_params(role, model_override)
     url = f"{config.OLLAMA_BASE_URL}/api/chat"
@@ -138,8 +143,9 @@ def _call_ollama_json_with_retry(
     options: dict[str, Any] = {"temperature": temp}
     if options_override:
         options.update(options_override)
+    attempt_messages = list(messages)
 
-    for _ in range(max_retries + 1):
+    for attempt in range(max_retries + 1):
         started = time.perf_counter()
         payload = {
             "model": model,
@@ -147,7 +153,7 @@ def _call_ollama_json_with_retry(
             "format": "json",
             "keep_alive": keep_alive,
             "options": options,
-            "messages": messages,
+            "messages": attempt_messages,
         }
         req = urllib.request.Request(
             url,
@@ -155,10 +161,13 @@ def _call_ollama_json_with_retry(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        raw_content: Any = None
+        parsed: Any = None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as res:
                 raw = json.loads(res.read().decode("utf-8"))
-            parsed = json.loads(raw.get("message", {}).get("content", "{}"))
+            raw_content = raw.get("message", {}).get("content", "{}")
+            parsed = json.loads(raw_content)
             if validator is not None:
                 validator(parsed)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -168,7 +177,12 @@ def _call_ollama_json_with_retry(
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             db.log_agent_run(meeting_id, role, model, elapsed_ms, False)
             last_err = exc
+            if retry_feedback_builder is not None and attempt < max_retries:
+                prev_output = parsed if parsed is not None else raw_content
+                attempt_messages = list(messages) + list(retry_feedback_builder(prev_output, exc))
 
+    if isinstance(last_err, InvalidScribeResponseError):
+        raise InvalidScribeResponseError(f"Ollama ({model}) の書記応答が不正です: {last_err}") from last_err
     raise RuntimeError(f"Ollama ({model}) 呼び出しに失敗しました: {last_err}")
 
 
@@ -228,7 +242,7 @@ def _format_agenda_context(agenda: str, agenda_state: dict[str, Any] | None) -> 
         lines.append(f"{idx}. [{st}] {it.get('title', '')}（{time_info}）{goal_suffix}")
 
     if agenda.strip():
-        lines.append(f"補足メモ: {agenda.strip()}")
+        lines.append(f"補足メモ（会議作成時の当初予定・メモ）: {agenda.strip()}")
     return "\n".join(lines)
 
 
@@ -704,77 +718,159 @@ def _apply_scribe_delta(
     )
 
 
-def _safe_merge_full_board_fallback(
-    current_board: dict[str, list[dict[str, Any]]],
-    parsed: dict[str, Any],
-    latest_text: str,
-    prev_utterances: list[dict[str, Any]],
-) -> ScribeBoardResult:
-    """LLMが旧来の全量4分類JSONを返した場合でも、無関係な既存項目の分類変更・削除を防ぐ安全マージ。"""
-    entries, _ = _flatten_board_with_ids(current_board)
-    has_change_intent = _has_explicit_board_change_intent(latest_text)
+_SCRIBE_DELTA_KEYS: tuple[str, ...] = ("add", "move", "update", "remove")
 
-    parsed_cats_by_norm: dict[str, set[str]] = {}
-    for cat in db.CATEGORIES:
-        val = parsed.get(cat, [])
-        if isinstance(val, list):
-            for x in val:
-                cleaned = str(x).strip()
-                if cleaned:
-                    parsed_cats_by_norm.setdefault(_norm_board_text(cleaned), set()).add(cat)
 
-    out: dict[str, list[str]] = {c: [] for c in db.CATEGORIES}
-    existing_norms: set[str] = set()
-    op_mutations: list[dict[str, Any]] = []
-    op_adds: list[dict[str, str]] = []
-    for entry in entries:
-        norm = _norm_board_text(entry["content"])
-        target_cat = entry["category"]
-        proposed_cats = parsed_cats_by_norm.get(norm, set())
-        if target_cat not in proposed_cats and len(proposed_cats) == 1:
-            proposed_cat = next(iter(proposed_cats))
-            if (
-                not entry["is_locked"]
-                and proposed_cat in db.CATEGORIES
-                and proposed_cat != target_cat
-                and has_change_intent
-                and _is_utterance_related_to_item(latest_text, entry["content"], prev_utterances)
-            ):
-                target_cat = proposed_cat
-                op_mutations.append(
-                    {
-                        "op": "move",
-                        "item_id": entry["item_id"],
-                        "item_version": entry["version"],
-                        "from_category": entry["orig_category"],
-                        "orig_content": entry["orig_content"],
-                        "to_category": target_cat,
-                        "new_content": entry["content"],
-                    }
+def _validate_scribe_delta_response(
+    parsed: Any,
+    valid_bids: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """書記LLMの応答が必須4配列差分スキーマ（add/move/update/remove）に厳密準拠しているか検証する（#40）。"""
+    if not isinstance(parsed, dict):
+        raise InvalidScribeResponseError("書記応答が JSON オブジェクトではありません。")
+
+    if any(cat in parsed for cat in db.CATEGORIES):
+        raise InvalidScribeResponseError(
+            "旧形式の4分類全量JSON（decisions/requests/waiting_materials/undecided）は使用できません。"
+            "必ず add/move/update/remove の4配列差分JSONで返してください。"
+        )
+
+    missing_keys = [k for k in _SCRIBE_DELTA_KEYS if k not in parsed]
+    if missing_keys:
+        raise InvalidScribeResponseError(
+            f"必須キー {', '.join(missing_keys)} が不足しています。"
+            "add / move / update / remove の4配列すべてを含めてください。"
+        )
+
+    unknown_keys = [k for k in parsed.keys() if k not in _SCRIBE_DELTA_KEYS]
+    if unknown_keys:
+        raise InvalidScribeResponseError(
+            f"未定義のキー {', '.join(str(k) for k in unknown_keys)} が含まれています。"
+            "add / move / update / remove の4キーのみを使用してください。"
+        )
+
+    for key in _SCRIBE_DELTA_KEYS:
+        if not isinstance(parsed.get(key), list):
+            raise InvalidScribeResponseError(
+                f"'{key}' は配列（list）である必要があります。"
+            )
+
+    validated_adds: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["add"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"add[{idx}] はオブジェクトである必要があります。")
+        raw_cat = item.get("category")
+        if not isinstance(raw_cat, str) or raw_cat.strip() not in db.CATEGORIES:
+            raise InvalidScribeResponseError(
+                f"add[{idx}].category は {' / '.join(db.CATEGORIES)} のいずれかを指定してください。"
+            )
+        raw_content = item.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise InvalidScribeResponseError(
+                f"add[{idx}].content は空でない文字列で指定してください。"
+            )
+        validated_adds.append({"category": raw_cat.strip(), "content": raw_content.strip()})
+
+    validated_moves: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["move"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"move[{idx}] はオブジェクトである必要があります。")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"move[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"move[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        raw_to_cat = item.get("to_category")
+        if not isinstance(raw_to_cat, str) or raw_to_cat.strip() not in db.CATEGORIES:
+            raise InvalidScribeResponseError(
+                f"move[{idx}].to_category は {' / '.join(db.CATEGORIES)} のいずれかを指定してください。"
+            )
+        normalized_move: dict[str, Any] = {
+            "id": bid,
+            "to_category": raw_to_cat.strip(),
+        }
+        if "content" in item and item["content"] is not None:
+            raw_content = item["content"]
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                raise InvalidScribeResponseError(
+                    f"move[{idx}].content を指定する場合は空でない文字列にしてください。"
                 )
-        existing_norms.add(norm)
-        out[target_cat].append(entry["content"])
+            normalized_move["content"] = raw_content.strip()
+        validated_moves.append(normalized_move)
 
-    for cat in db.CATEGORIES:
-        val = parsed.get(cat, [])
-        if not isinstance(val, list):
-            continue
-        for x in val:
-            cleaned = str(x).strip()
-            if not cleaned:
-                continue
-            norm = _norm_board_text(cleaned)
-            if norm in existing_norms:
-                continue
-            if _is_utterance_related_to_item(latest_text, cleaned, prev_utterances):
-                existing_norms.add(norm)
-                out[cat].append(cleaned)
-                op_adds.append({"category": cat, "content": cleaned})
+    validated_updates: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["update"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(f"update[{idx}] はオブジェクトである必要があります。")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"update[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"update[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        raw_content = item.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise InvalidScribeResponseError(
+                f"update[{idx}].content は空でない文字列で指定してください。"
+            )
+        validated_updates.append({"id": bid, "content": raw_content.strip()})
 
-    return ScribeBoardResult(
-        out,
-        scribe_ops={"removes": [], "mutations": op_mutations, "adds": op_adds},
+    validated_removes: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed["remove"]):
+        if not isinstance(item, dict):
+            raise InvalidScribeResponseError(
+                f"remove[{idx}] は {{\"id\":\"B1\"}} 形式のオブジェクトである必要があります。"
+            )
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise InvalidScribeResponseError(f"remove[{idx}].id は有効な項目ID文字列で指定してください。")
+        bid = raw_id.strip()
+        if bid not in valid_bids:
+            raise InvalidScribeResponseError(
+                f"remove[{idx}].id '{bid}' は現在の議事ボードに存在しません。"
+            )
+        validated_removes.append({"id": bid})
+
+    return {
+        "add": validated_adds,
+        "move": validated_moves,
+        "update": validated_updates,
+        "remove": validated_removes,
+    }
+
+
+def _build_scribe_retry_feedback(
+    prev_output: Any,
+    exc: Exception,
+    valid_bids: set[str],
+) -> list[dict[str, str]]:
+    if isinstance(prev_output, str):
+        prev_preview = prev_output.strip()[:500]
+    else:
+        try:
+            prev_preview = json.dumps(prev_output, ensure_ascii=False)[:500]
+        except Exception:
+            prev_preview = str(prev_output)[:500]
+    valid_ids_text = ", ".join(sorted(valid_bids)) if valid_bids else "なし（既存項目はありません）"
+    feedback = (
+        f"前回の応答は次の理由で受理できませんでした: {exc}\n"
+        "旧形式（decisions/requests/waiting_materials/undecided の全量JSON）や空オブジェクトは禁止です。\n"
+        f"使用可能な既存項目ID: {valid_ids_text}\n"
+        "必ず次の4配列キーすべてを含むJSONオブジェクトのみで再回答してください（変更なしの場合はすべて空配列）:\n"
+        '{"add":[{"category":"decisions|requests|waiting_materials|undecided","content":"新規追加内容"}],'
+        '"move":[{"id":"B1","to_category":"decisions|requests|waiting_materials|undecided","content":"変更後の文言(省略可)"}],'
+        '"update":[{"id":"B2","content":"更新後の文言"}],'
+        '"remove":[{"id":"B3"}]}'
     )
+    return [
+        {"role": "assistant", "content": prev_preview or "{}"},
+        {"role": "user", "content": feedback},
+    ]
 
 
 def _slice_utterances_before(
@@ -859,7 +955,8 @@ def run_scribe(
     if is_skippable_scribe_utterance(latest_text, latest_speaker):
         return noop_result
 
-    entries, _ = _flatten_board_with_ids(current_board)
+    entries, by_id = _flatten_board_with_ids(current_board)
+    valid_bids = set(by_id.keys())
     if entries:
         board_lines = "\n".join(
             f"- [{e['bid']}] ({e['category']}){' [LOCKED]' if e['is_locked'] else ''} {e['content']}"
@@ -872,13 +969,16 @@ def run_scribe(
         "あなたは対面会議に同席している優秀な『書記エージェント』です。\n"
         "【重要ルール】\n"
         "1. 評価対象は『今回評価する最新発言』の1件だけです。過去のボード項目を勝手に再分類・削除・書き換えしてはいけません。\n"
-        "2. 最新発言が雑談・挨拶・相槌・質問・進行上のやり取りで議事ボードに記録すべき内容を含まない場合は、"
-        '必ず空の差分 {"add":[],"move":[],"update":[],"remove":[]} を返してください。\n'
-        "3. 既存項目（B1, B2...）のカテゴリ移動（move）・文言更新（update）・削除（remove）は、"
+        "2. 出力JSONは必ず add・move・update・remove の4配列キーのみで構成してください。"
+        "旧形式の4分類全量キー（decisions / requests / waiting_materials / undecided）をトップレベルに出力することは禁止です。\n"
+        "3. 最新発言が雑談・挨拶・相槌・質問・進行上のやり取りで議事ボードに記録すべき内容を含まない場合は、"
+        '必ず空の4配列差分 {"add":[],"move":[],"update":[],"remove":[]} を返してください。\n'
+        "4. 既存項目（B1, B2...）のカテゴリ移動（move）・文言更新（update）・削除（remove）は、"
+        "【現在の議事ボード】に存在する有効なIDのみを指定し、"
         "最新発言がその既存項目を直接指して明示的に決定・変更・撤回している場合のみ行ってください。"
         "無関係な最新発言のときに既存項目を move / update / remove することは禁止です。\n"
-        "4. [LOCKED] の項目は変更・移動・削除しないでください。\n\n"
-        "出力スキーマ（JSONのみ）:\n"
+        "5. [LOCKED] の項目は変更・移動・削除しないでください。\n\n"
+        "出力スキーマ（JSONのみ・4キー必須）:\n"
         '{"add":[{"category":"decisions|requests|waiting_materials|undecided","content":"新規追加内容"}],'
         '"move":[{"id":"B1","to_category":"decisions|requests|waiting_materials|undecided","content":"変更後の文言(省略可)"}],'
         '"update":[{"id":"B2","content":"更新後の文言"}],'
@@ -891,6 +991,13 @@ def run_scribe(
         f"【今回評価する最新発言（この1件のみを反映対象にする）】\n"
         f"[{target_utterance.get('seq_no', '')}] {latest_speaker}: {latest_text}"
     )
+
+    def _validate_for_scribe(resp: Any) -> None:
+        _validate_scribe_delta_response(resp, valid_bids)
+
+    def _feedback_for_scribe(prev_resp: Any, exc: Exception) -> list[dict[str, str]]:
+        return _build_scribe_retry_feedback(prev_resp, exc, valid_bids)
+
     parsed, _ = _call_ollama_json_with_retry(
         meeting_id,
         "scribe",
@@ -899,15 +1006,12 @@ def run_scribe(
             {"role": "user", "content": user_prompt},
         ],
         model_override=model_override,
+        max_retries=2,
+        validator=_validate_for_scribe,
+        retry_feedback_builder=_feedback_for_scribe,
     )
-    if not isinstance(parsed, dict):
-        return noop_result
-
-    if any(k in parsed for k in ("add", "move", "update", "remove")):
-        return _apply_scribe_delta(current_board, parsed, latest_text, prev_utterances)
-    if any(cat in parsed for cat in db.CATEGORIES):
-        return _safe_merge_full_board_fallback(current_board, parsed, latest_text, prev_utterances)
-    return noop_result
+    validated_delta = _validate_scribe_delta_response(parsed, valid_bids)
+    return _apply_scribe_delta(current_board, validated_delta, latest_text, prev_utterances)
 
 
 def _build_facilitator_trigger(
@@ -1392,30 +1496,37 @@ def _resolve_summarizer_limits() -> dict[str, int]:
 _GENERIC_ACTION_OWNERS: frozenset[str] = frozenset(
     {"参加者", "全員", "全体", "担当", "担当者", "対象", "未定", "未決", "なし", "特になし", "各自"}
 )
-_GENERIC_ACTION_TASK_WORDS: frozenset[str] = frozenset(
+_ACTION_META_STOPWORDS: frozenset[str] = frozenset(
     {
         "担当",
         "担当者",
         "期限",
         "目安",
-        "対応",
-        "実施",
-        "提出",
-        "共有",
-        "確認",
-        "作成",
-        "構築",
-        "報告",
         "予定",
         "完了",
         "作業",
-        "連絡",
-        "調整",
-        "準備",
-        "検討",
-        "送付",
+        "対応",
         "進行",
+        "まで",
+        "までに",
     }
+)
+_ACTION_VERB_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"共有", "配布", "送付", "提示", "展開"}),
+    frozenset({"提出", "納品", "送付", "共有"}),
+    frozenset({"作成", "設計", "用意", "準備", "整理"}),
+    frozenset({"構築", "整備", "準備", "セットアップ"}),
+    frozenset({"報告", "連絡", "共有"}),
+    frozenset({"実施", "実行", "開催", "検証", "テスト"}),
+    frozenset({"確認", "チェック", "精査", "レビュー"}),
+    frozenset({"調整", "相談", "合意", "依頼"}),
+    frozenset({"修正", "更新", "変更", "反映"}),
+    frozenset({"公開", "リリース", "反映"}),
+    frozenset({"廃止", "削除", "中止", "撤回", "却下", "見送り"}),
+)
+_ALL_ACTION_VERBS: frozenset[str] = frozenset().union(*_ACTION_VERB_GROUPS)
+_DESTRUCTIVE_ACTION_VERBS: frozenset[str] = frozenset(
+    {"廃止", "削除", "中止", "撤回", "却下", "見送り"}
 )
 
 
@@ -1674,7 +1785,7 @@ def _condense_digest_blocks_if_needed(
         "あなたは長時間会議の『まとめ統合補助』です。"
         "複数の区間メモを統合し、決定事項・担当・期限・要点を1つも落とさずJSONで整理してください。\n"
         "出力スキーマ:\n"
-        '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限）"],"key_points":["要点"]}'
+        '{"decisions":["決定事項"],"action_items":["【担当者名】作業内容（期限）"],"key_points":["要点"]}'
     )
     batch_header_reserve = 48
     max_batch_body_chars = max_input_chars - len(batch_system) - batch_header_reserve
@@ -1803,36 +1914,405 @@ def _extract_action_owner(text: str) -> str | None:
     return None
 
 
-def _extract_action_task_tokens(text: str, owner: str | None) -> set[str]:
+_ACTION_SCOPE_BRIDGE_RE = (
+    r"(?:"
+    r"する(?:の|こと|予定|つもり)?"
+    r"|して(?:は|も)?"
+    r"|の?(?:件|予定|作業|対応|実施)"
+    r")?"
+    r"(?:\s*(?:[をはもがの]|について(?:は|も)?|に関して(?:は|も)?))?"
+    r"(?:\s*(?:今回|一旦|いったん|今後|当面|原則|すべて|全て|完全に|全面的に|一切|全く|まったく|やはり|やっぱり|結局|既に|すでに|もう|特段|特に)(?:[はも])?)*"
+    r"\s*"
+)
+_ACTION_NEGATION_AFTER_VERB_RE = re.compile(
+    r"^"
+    + _ACTION_SCOPE_BRIDGE_RE
+    + r"(?:"
+    r"しない|しません|せず|せずに|しないで|"
+    r"しなくて(?:も)?(?:よい|いい|良い|問題ない|構わない|かまわない|大丈夫|済む|すむ|OK|ok)|"
+    r"する必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"行わない|行いません|行わず|やらない|やりません|やらず|"
+    r"実施しない|実施しません|対応しない|対応しません|"
+    r"できな(?:い|く)|できません|できかね|"
+    r"不要|無用|必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"なし|無し|不可|禁止|"
+    r"取り?消[しすさっ]|取り?消し|取消|キャンセル|"
+    r"取り?[や止]め|中止|見送[りるらっ]|見送り|見合わ[せす]|"
+    r"撤回|却下|廃止|削除|白紙|保留|断念|除外|割愛|スキップ|省略|先送り|延期|凍結|"
+    r"やめ[るたて]|辞め[るたて]|止め[るたて]"
+    r")"
+)
+_OBLIGATION_DOUBLE_NEG_FOLLOW_RE = re.compile(
+    r"^と(?:いけない|いけません|だめ|ダメ|いかん|まずい)"
+)
+_ADNOMINAL_AFTER_NEG_RE = re.compile(
+    r"^(?:(?:な|の|した|された)[一-龥ァ-ヶーA-Za-z]|済み)"
+)
+_OBLIGATION_DOUBLE_NEG_END_RE = re.compile(
+    r"(?:なければ|なくては|ないと|なきゃ|ねば)"
+    r"(?:ならない|なりません|いけない|いけません|だめ|ダメ|いかん|まずい)"
+    r"(?:\s*(?:こと|予定|方針|です|だ))?$"
+)
+_PREDICATE_TAIL_RE = (
+    r"(?:\s*(?:こと(?:にした|になった|とする|とした|にする|です|だ)?|"
+    r"予定|方針|方向|判断|決定|見込み|扱い|です|だ))?$"
+)
+_PREDICATE_NEGATION_END_RE = re.compile(
+    r"(?:"
+    r"しない|しません|せず|せずに|しないで|"
+    r"行わない|行いません|行わず|やらない|やりません|やらず|"
+    r"実施しない|実施しません|対応しない|対応しません|"
+    r"できない|できません|できかねる|できかねます|"
+    r"(?<![少危幼切拙儚汚必題])[一-龥][ぁ-ん]{0,2}(?:ない|ません|ず|ずに)|"
+    r"なくて(?:も)?(?:よい|いい|良い|問題ない|構わない|かまわない|大丈夫|済む|すむ|OK|ok)|"
+    r"必要(?:は|が|も)?(?:ない|なし|無し|ありません|なくなった|なくなる)|"
+    r"(?:予定|つもり|見込み)(?:は|が|も)?(?:ない|なし|無し|ありません)"
+    r")"
+    + _PREDICATE_TAIL_RE
+)
+_PREDICATE_CANCELLATION_END_RE = re.compile(
+    r"(?:"
+    r"取り?消[しすさっ](?:た|ます|ました|れ(?:る|た|ます|ました))?|"
+    r"取り?消し|取消|キャンセル|"
+    r"取り?[や止]め(?:る|た|ます|ました|られ(?:る|た|ます|ました))?|"
+    r"中止|見送[りるらっ](?:た|ます|ました|れ(?:る|た|ます|ました))?|見送り|"
+    r"見合わ[せす](?:る|た|ます|ました)?|"
+    r"撤回|却下|白紙|保留|断念|先送り|延期|凍結|"
+    r"やめ(?:る|た|ます|ました)|辞め(?:る|た|ます|ました)|止め(?:る|た|ます|ました)|"
+    r"不要|無用|不可|禁止|なし|無し"
+    r")"
+    r"(?:する|します|した|しました|され(?:る|た|ます|ました)|"
+    r"とする|とした|にする|にした|となる|となった|になった|になる|"
+    r"予定|方針|決定|判断|扱い|です|だ)?$"
+)
+_CANCELLATION_TAG_RE = re.compile(
+    r"^(?:(?:状態|対応|予定|ステータス)[:：]\s*)?"
+    r"(?:中止|取り?消し|取消|キャンセル|取り?[や止]め|見送[りる]?|"
+    r"不要|無用|撤回|却下|廃止|白紙|無効|対象外|"
+    r"実施しない|行わない|やらない|対応しない|共有しない|提出しない|なし|無し|不可|禁止)"
+    r"(?:済み|予定|決定)?$"
+)
+_TRAILING_DEADLINE_OUTSIDE_PARENS_RE = re.compile(
+    r"(?:\s*(?:期限|締切|〆切|納期)?[:：]?\s*"
+    r"(?:\d{4}\s*年\s*)?"
+    r"(?:\d{1,2}\s*月\s*\d{1,2}\s*日|(?<!\d)\d{1,2}/\d{1,2}(?!\d)|"
+    r"(?:今週|来週|再来週|今月|来月|明日|明後日|本日|今日)(?:中|末|[月火水木金土日]曜(?:日)?)?)"
+    r"(?:まで|までに)?\s*)+$"
+)
+_PREDICATE_DESTRUCTIVE_MAP: tuple[tuple[str, str], ...] = (
+    ("廃止", "廃止"),
+    ("削除", "削除"),
+    ("中止", "中止"),
+    ("撤回", "撤回"),
+    ("却下", "却下"),
+    ("見送り", "見送り"),
+    ("見送る", "見送り"),
+    ("見送った", "見送り"),
+    ("見送られ", "見送り"),
+)
+_PREDICATE_DESTRUCTIVE_SUFFIX_RE = re.compile(
+    r"^(?:る|た|ます|ました|"
+    r"(?:こと(?:にした|になった|とする|とした|にする)|"
+    r"する|します|した|しました|しない|しません|せず|"
+    r"され(?:る|た|ます|ました)|"
+    r"とする|とした|にする|にした|となる|となった|になった|になる|"
+    r"を決定|を決めた|予定|方針|決定|判断|扱い|です|だ))?$"
+)
+
+
+def _extract_action_core_clause(text: str) -> str:
+    """担当者・括弧・末尾期限・句読点を除き、主述語が末尾に来る本文を取り出す。"""
+    core = re.sub(r"【[^】]*】", " ", text)
+    core = re.sub(r"（[^）]*）", " ", core)
+    core = re.sub(r"\([^)]*\)", " ", core)
+    while True:
+        prev = core
+        core = core.strip().rstrip("。、.,!！?？:：;；・")
+        core = _TRAILING_DEADLINE_OUTSIDE_PARENS_RE.sub("", core)
+        core = core.strip().rstrip("。、.,!！?？:：;；・")
+        if core == prev:
+            break
+    return re.sub(r"\s+", " ", core).strip()
+
+
+def _has_cancellation_tag(text: str) -> bool:
+    """【中止】【取消】（取り消し）（不要）等、括弧内の単独取消タグのみを検知する。"""
+    for m in re.finditer(r"【([^】]+)】|（([^）]+)）|\(([^)]+)\)", text):
+        raw_tag = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not raw_tag:
+            continue
+        for part in re.split(r"[/／・,，\s]+", raw_tag):
+            if part and _CANCELLATION_TAG_RE.fullmatch(part.strip()):
+                return True
+    return False
+
+
+def _extract_predicate_destructive_verbs(text: str) -> set[str]:
+    """主述語位置（文末）が破壊的動作で終わる場合のみ抽出し、連体修飾内の語は無視する。"""
+    core = _extract_action_core_clause(text)
+    if not core:
+        return set()
+    found: set[str] = set()
+    for token, canonical in _PREDICATE_DESTRUCTIVE_MAP:
+        for m in re.finditer(re.escape(token), core):
+            if _PREDICATE_DESTRUCTIVE_SUFFIX_RE.fullmatch(core[m.end() :]):
+                found.add(canonical)
+                break
+    return found
+
+
+def _extract_all_action_owners(
+    text: str,
+    *,
+    known_owners: set[str] | None = None,
+) -> set[str]:
+    owners: set[str] = set()
+    known = known_owners or set()
+    for m in re.finditer(r"【([^】]{1,24})】", text):
+        slash_parts = [p.strip() for p in re.split(r"[/／]+", m.group(1)) if p.strip()]
+        if not slash_parts:
+            continue
+        # 先頭セグメントは常に担当者欄（その中の「・」「、」区切りも複数人として抽出）
+        for sub in re.split(r"[・、,，\s]+", slash_parts[0]):
+            cleaned = _clean_owner_candidate(sub)
+            if cleaned:
+                owners.add(cleaned)
+        # スラッシュ後半（例: 【佐藤/設計】）は既知担当者または敬称付きの場合のみ担当者として扱う（#47/#55）
+        for extra_part in slash_parts[1:]:
+            for sub in re.split(r"[・、,，\s]+", extra_part):
+                has_honorific = bool(re.search(r"(?:さん|氏|様|殿)$", sub))
+                cleaned = _clean_owner_candidate(sub)
+                if cleaned and (cleaned in known or has_honorific):
+                    owners.add(cleaned)
+
+    for m in re.finditer(r"担当(?:者)?\s*[:：はが]\s*([^\s、。/／（()）]{1,16})", text):
+        cleaned_raw = re.sub(r"(?:で|が|は|にて)$", "", m.group(1))
+        cleaned = _clean_owner_candidate(cleaned_raw)
+        if cleaned:
+            owners.add(cleaned)
+
+    for m in re.finditer(
+        r"(?:^|[、。・,，\s/／])([一-龥ァ-ヶーA-Za-z]{2,10})(?:さん|氏|様)?\s*[:：]",
+        text,
+    ):
+        cleaned = _clean_owner_candidate(m.group(1))
+        if cleaned:
+            owners.add(cleaned)
+    return owners
+
+
+def _extract_action_verbs(text: str) -> set[str]:
+    low = text.lower()
+    return {v for v in _ALL_ACTION_VERBS if v in low}
+
+
+def _is_action_negated(text: str, verbs: set[str] | None = None) -> bool:
+    if _has_cancellation_tag(text):
+        return True
+    core = _extract_action_core_clause(text)
+    if not core:
+        return False
+
+    target_verbs = verbs if verbs is not None else _extract_action_verbs(core)
+    for verb in target_verbs:
+        escaped = re.escape(verb)
+        for m in re.finditer(rf"(?:未|非|不){escaped}", core):
+            after = core[m.end() :]
+            if not re.match(
+                r"^(?:(?:な|の|した)[一-龥ァ-ヶーA-Za-z]|(?:事項|項目|点|部分|箇所|資料|ファイル|作業|タスク))",
+                after,
+            ):
+                return True
+        for vm in re.finditer(escaped, core):
+            after = core[vm.end() :]
+            nm = _ACTION_NEGATION_AFTER_VERB_RE.match(after)
+            if not nm:
+                continue
+            rest = after[nm.end() :]
+            if _OBLIGATION_DOUBLE_NEG_FOLLOW_RE.match(rest):
+                continue
+            if _ADNOMINAL_AFTER_NEG_RE.match(rest):
+                continue
+            return True
+
+    if not _OBLIGATION_DOUBLE_NEG_END_RE.search(core):
+        if _PREDICATE_NEGATION_END_RE.search(core) or _PREDICATE_CANCELLATION_END_RE.search(core):
+            return True
+    return False
+
+
+def _verbs_compatible(
+    expected_verbs: set[str],
+    candidate_verbs: set[str],
+    *,
+    expected_text: str = "",
+    candidate_text: str = "",
+) -> bool:
+    if expected_text and candidate_text:
+        if expected_verbs:
+            related_groups = [g for g in _ACTION_VERB_GROUPS if expected_verbs & g]
+            relevant_candidate_verbs = {
+                cv
+                for cv in candidate_verbs
+                if cv in expected_verbs or any(cv in g for g in related_groups)
+            }
+            if not relevant_candidate_verbs:
+                relevant_candidate_verbs = expected_verbs
+        else:
+            relevant_candidate_verbs = candidate_verbs
+        if _is_action_negated(expected_text, expected_verbs) != _is_action_negated(
+            candidate_text, relevant_candidate_verbs
+        ):
+            return False
+        if _extract_predicate_destructive_verbs(candidate_text) - _extract_predicate_destructive_verbs(
+            expected_text
+        ):
+            return False
+    elif (candidate_verbs & _DESTRUCTIVE_ACTION_VERBS) - expected_verbs:
+        return False
+    if not expected_verbs:
+        return True
+    if expected_verbs & candidate_verbs:
+        return True
+    for group in _ACTION_VERB_GROUPS:
+        if (expected_verbs & group) and (candidate_verbs & group):
+            return True
+    return False
+
+
+def _strip_action_affixes(chunk: str) -> str:
+    cur = chunk
+    changed = True
+    strip_words = sorted(_ALL_ACTION_VERBS | _ACTION_META_STOPWORDS, key=len, reverse=True)
+    while changed and len(cur) >= 3:
+        changed = False
+        for word in strip_words:
+            if len(cur) > len(word) + 1 and cur.endswith(word):
+                cur = cur[: -len(word)]
+                changed = True
+                break
+            if len(cur) > len(word) + 1 and cur.startswith(word):
+                cur = cur[len(word) :]
+                changed = True
+                break
+    return cur
+
+
+def _extract_action_target_chunks(text: str, owner: str | None) -> list[str]:
     stripped = re.sub(r"【[^】]*】", " ", text)
+    stripped = re.sub(r"担当(?:者)?\s*[:：はが]\s*[^\s、。/／（()）]{1,16}", " ", stripped)
     stripped = re.sub(r"\d{4}\s*年", " ", stripped)
     stripped = re.sub(r"\d{1,2}\s*月\s*\d{1,2}\s*日", " ", stripped)
     stripped = re.sub(r"(?<!\d)\d{1,2}/\d{1,2}(?!\d)", " ", stripped)
-    tokens = _extract_semantic_tokens(stripped)
-    excluded = set(_GENERIC_ACTION_TASK_WORDS)
+    stripped = re.sub(
+        r"(今週|来週|再来週|今月|来月|明日|明後日|本日|今日)(?:中|末|[月火水木金土日]曜(?:日)?)?",
+        " ",
+        stripped,
+    )
+    excluded = set(_ACTION_META_STOPWORDS) | set(_ALL_ACTION_VERBS) | set(_SEMANTIC_STOPWORDS)
     if owner:
         excluded.add(owner.lower())
         excluded.update(_extract_semantic_tokens(owner))
-    return {t for t in tokens if t not in excluded}
+
+    raw_phrases = re.findall(r"[ァ-ヶーA-Za-z0-9\u4e00-\u9fff]{2,}", stripped)
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for phrase in raw_phrases:
+        cleaned = _strip_action_affixes(phrase)
+        low = cleaned.lower()
+        if len(cleaned) < 2 or low in excluded:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            chunks.append(cleaned)
+    return chunks
+
+
+def _target_chunk_matches(expected_chunk: str, candidate_text: str) -> bool:
+    if expected_chunk in candidate_text:
+        return True
+    if len(expected_chunk) >= 5 and expected_chunk[-3:] in candidate_text:
+        return True
+    return False
+
+
+def _targets_compatible(expected_chunks: list[str], candidate_text: str) -> bool:
+    if not expected_chunks:
+        return True
+    if len(expected_chunks) == 1:
+        return _target_chunk_matches(expected_chunks[0], candidate_text)
+    return any(_target_chunk_matches(c, candidate_text) for c in expected_chunks)
+
+
+def _action_line_matches_expected(
+    *,
+    expected_text: str = "",
+    fa_text: str,
+    fa_dates: set[str],
+    expected_owner: str | None,
+    known_owners: set[str],
+    other_owners: set[str],
+    expected_deadlines: set[str],
+    expected_chunks: list[str],
+    expected_verbs: set[str],
+) -> bool:
+    line_owners = _extract_all_action_owners(fa_text, known_owners=known_owners)
+    if len(line_owners) > 1:
+        return False
+    if expected_owner:
+        if line_owners and line_owners != {expected_owner}:
+            return False
+        if expected_owner not in fa_text:
+            return False
+        if any(other in fa_text for other in other_owners if other not in expected_owner):
+            return False
+
+    if expected_deadlines and fa_dates != expected_deadlines:
+        return False
+
+    if not _targets_compatible(expected_chunks, fa_text):
+        return False
+
+    candidate_verbs = _extract_action_verbs(fa_text)
+    if not _verbs_compatible(
+        expected_verbs,
+        candidate_verbs,
+        expected_text=expected_text,
+        candidate_text=fa_text,
+    ):
+        return False
+
+    return True
 
 
 def _find_suspected_omitted_chunk_actions(
     chunk_digests: list[dict[str, Any]],
     final_actions: list[str],
 ) -> list[dict[str, str]]:
-    """区間要約で検出した担当・作業・期限の組み合わせが最終 next_actions に含まれているか照合する（#47）。"""
+    """区間要約で検出した担当・作業・期限の組み合わせが最終 next_actions に含まれているか1作業ごとに照合する（#47）。"""
     suspected: list[dict[str, str]] = []
     seen_norms: set[str] = set()
 
     prepared_finals = [
         {
-            "text": fa,
+            "text": fa.strip(),
             "dates": _normalize_action_date_tokens(fa),
-            "tokens": _extract_semantic_tokens(fa),
         }
         for fa in final_actions
         if isinstance(fa, str) and fa.strip()
     ]
+
+    known_owners: set[str] = set()
+    for chunk_entry in chunk_digests:
+        for raw_item in chunk_entry.get("action_items", []):
+            if isinstance(raw_item, str) and raw_item.strip():
+                single = _extract_action_owner(raw_item)
+                if single:
+                    known_owners.add(single)
+    for chunk_entry in chunk_digests:
+        for raw_item in chunk_entry.get("action_items", []):
+            if isinstance(raw_item, str) and raw_item.strip():
+                known_owners.update(_extract_all_action_owners(raw_item, known_owners=known_owners))
 
     for chunk_entry in chunk_digests:
         label = str(chunk_entry.get("label") or f"パート {chunk_entry.get('part', '?')}")
@@ -1847,25 +2327,26 @@ def _find_suspected_omitted_chunk_actions(
 
             owner = _extract_action_owner(action_item)
             deadlines = _normalize_action_date_tokens(action_item)
-            task_tokens = _extract_action_task_tokens(action_item, owner)
-            if not owner and not deadlines and not task_tokens:
+            target_chunks = _extract_action_target_chunks(action_item, owner)
+            expected_verbs = _extract_action_verbs(action_item)
+            if not owner and not deadlines and not target_chunks:
                 continue
 
-            matched = False
-            for pf in prepared_finals:
-                fa_text = pf["text"]
-                if owner and owner not in fa_text:
-                    continue
-                if deadlines and not all(
-                    (d in pf["dates"] or d in fa_text) for d in deadlines
-                ):
-                    continue
-                if task_tokens and not _tokens_overlap(
-                    action_item, task_tokens, fa_text, pf["tokens"]
-                ):
-                    continue
-                matched = True
-                break
+            other_owners = {o for o in known_owners if o != owner}
+            matched = any(
+                _action_line_matches_expected(
+                    expected_text=action_item,
+                    fa_text=pf["text"],
+                    fa_dates=pf["dates"],
+                    expected_owner=owner,
+                    known_owners=known_owners,
+                    other_owners=other_owners,
+                    expected_deadlines=deadlines,
+                    expected_chunks=target_chunks,
+                    expected_verbs=expected_verbs,
+                )
+                for pf in prepared_finals
+            )
 
             if not matched:
                 missing_parts: list[str] = []
@@ -1925,8 +2406,8 @@ def run_summarizer(
             "あなたは会議の『まとめ役エージェント』として締めのコメントとネクストアクションを作成します。"
             "spoken_closing は音声合成で読み上げるため、記号を使わず3文以内の自然な話し言葉にしてください。"
             "会議の冒頭・中盤・終盤で合意された決定事項・担当・期限を漏らさず next_actions に含めてください。\n"
-            "出力スキーマ:\n"
-            '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当/対象】やること（期限目安）"]}'
+            "出力スキーマ（角括弧内は担当者名のみ、対象は作業本文に含める）:\n"
+            '{"spoken_closing":"会議締めの口頭コメント","next_actions":["【担当者名】作業内容（期限）"]}'
         )
         agenda_context = _format_agenda_context(agenda, agenda_state)
         board_json = json.dumps(plain, ensure_ascii=False)
@@ -1967,8 +2448,8 @@ def run_summarizer(
                 "あなたは長時間会議の『まとめ抽出エージェント』です。"
                 "割り当てられた区間から、決定事項・アクション（担当と期限）・重要論点を1件も漏らさずJSONで抽出してください。"
                 "該当がない配列は空配列 [] にしてください。\n"
-                "出力スキーマ:\n"
-                '{"decisions":["決定事項"],"action_items":["【担当/対象】やること（期限目安）"],"key_points":["要点"]}'
+                "出力スキーマ（角括弧内は担当者名のみ、対象は作業本文に含める）:\n"
+                '{"decisions":["決定事項"],"action_items":["【担当者名】作業内容（期限）"],"key_points":["要点"]}'
             )
             prompt_title = title
             prompt_agenda = agenda_context
@@ -2243,7 +2724,7 @@ def build_markdown(
                 f"- {mark} {idx}. {it.get('title', '')}（予定 {alloc}分 / 実績 {actual_label}{status_suffix}{goal_suffix}）"
             )
         if agenda.strip():
-            agenda_lines.append(f"\n補足メモ: {agenda.strip()}")
+            agenda_lines.append(f"\n補足メモ（会議作成時の当初予定・メモ）: {agenda.strip()}")
         agenda_heading = "## アジェンダ・進行実績"
         agenda_body = "\n".join(agenda_lines)
     else:

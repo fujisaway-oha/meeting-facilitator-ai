@@ -487,6 +487,8 @@ class MeetingScribeCoordinator:
                     if not is_completed:
                         self._record_failed_item(meeting_id, utterance, model, use_mock, str(exc))
                         self._best_effort_update_job_status(utterance, "failed", last_error=str(exc))
+                        if broadcast_board:
+                            await self._broadcast(meeting_id, "scribe.error", {"message": str(exc)})
                 raise
             finally:
                 if uid_str:
