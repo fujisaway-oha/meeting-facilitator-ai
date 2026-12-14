@@ -86,4 +86,24 @@ test("buildModelsConfigWarning returns null when ok and warning details on fallb
   assert.ok(warning.title.includes("既定モデル"));
   assert.ok(warning.title.includes("scribe"));
   assert.ok(warning.toastMessage.includes("agents.scribe.model"));
+
+  const paramWarning = buildModelsConfigWarning({
+    ok: false,
+    used_fallback: true,
+    fallback_roles: [],
+    fallback_params: { "ollama.request_timeout_sec": 90 },
+    config_path: "config/models.yaml",
+    errors: [
+      "設定項目 'ollama.request_timeout_sec' が不正です（1〜86400 の整数である必要があります / 指定値: 'bad'）。既定値 90 を使用します。",
+    ],
+    effective_models: {
+      facilitator: "llama3.1:latest",
+      scribe: "qwen2.5:14b",
+      summarizer: "gemma3:12b",
+    },
+  });
+  assert.ok(paramWarning !== null);
+  assert.ok(!paramWarning.title.includes("既定モデル"));
+  assert.ok(paramWarning.title.includes("ollama.request_timeout_sec"));
+  assert.ok(paramWarning.toastMessage.includes("90"));
 });

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -71,9 +72,10 @@ async def on_startup() -> None:
     _, cfg_status = config.load_models_config_with_status()
     if cfg_status.get("used_fallback"):
         logger.warning(
-            "Startup models config warning: %s (effective_models=%s)",
+            "Startup models config warning: %s (effective_models=%s, fallback_params=%s)",
             "; ".join(cfg_status.get("errors", [])),
             cfg_status.get("effective_models", {}),
+            cfg_status.get("fallback_params", {}),
         )
     recovered = scribe_coordinator.recover_pending_jobs(start_workers=True)
     if recovered["pending"] or recovered["failed"]:
@@ -191,7 +193,7 @@ class BoardItemPatchRequest(BaseModel):
     category: str
     content: str
     is_locked: bool = True
-    expected_version: int | None = None
+    expected_version: Any = None
 
 
 class FacilitateRequest(BaseModel):
@@ -1143,12 +1145,35 @@ async def api_voice_chat(
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+def _validate_patch_expected_version(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+    return raw
+
+
+def _parse_delete_expected_version(raw: str | int | None) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+    if isinstance(raw, int):
+        if raw < 1:
+            raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]*", raw):
+        return int(raw)
+    raise HTTPException(status_code=400, detail="expected_version は 1 以上の整数で指定してください。")
+
+
 # --- Manual Board Edit / Lock ---
 @app.patch("/api/meetings/{meeting_id}/board-items", dependencies=[Depends(auth.require_auth)])
 async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> dict[str, Any]:
     _ensure_meeting_active(meeting_id)
     if not body.content.strip():
         raise HTTPException(status_code=400, detail="項目内容を入力してください。")
+    validated_version = _validate_patch_expected_version(body.expected_version)
     try:
         board = db.upsert_manual_board_item(
             meeting_id=meeting_id,
@@ -1156,7 +1181,7 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
             content=body.content,
             item_id=body.item_id,
             is_locked=body.is_locked,
-            expected_version=body.expected_version,
+            expected_version=validated_version,
         )
     except db.BoardItemNotFoundError as exc:
         return JSONResponse(
@@ -1187,14 +1212,15 @@ async def api_patch_board_item(meeting_id: str, body: BoardItemPatchRequest) -> 
 async def api_delete_board_item(
     meeting_id: str,
     item_id: str,
-    expected_version: int | None = None,
+    expected_version: str | int | None = None,
 ) -> Any:
     _ensure_meeting_active(meeting_id)
+    validated_version = _parse_delete_expected_version(expected_version)
     try:
         board = db.delete_board_item(
             meeting_id,
             item_id,
-            expected_version=expected_version,
+            expected_version=validated_version,
         )
     except db.BoardItemNotFoundError as exc:
         return JSONResponse(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import importlib.util
 import json
 import os
 import sys
@@ -4014,6 +4015,440 @@ class TestIssue55LongMeetingVerifier(unittest.TestCase):
         self.assertEqual(observed_metas[0]["chunk_count"], 1)
         self.assertTrue(observed_metas[1]["chunked"])
         self.assertGreaterEqual(observed_metas[1]["chunk_count"], 2)
+
+
+class TestIssue57ModelsConfigNumericValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        if config.yaml is None:
+            self.skipTest("PyYAML is not installed")
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_config_path = config.CONFIG_PATH
+        self._orig_warn_key = config._LAST_CONFIG_WARNING_KEY
+        config._LAST_CONFIG_WARNING_KEY = None
+
+    def tearDown(self) -> None:
+        config.CONFIG_PATH = self._orig_config_path
+        config._LAST_CONFIG_WARNING_KEY = self._orig_warn_key
+        self._tmpdir.cleanup()
+
+    def _load_base_models_yaml(self) -> dict:
+        base_path = config.BASE_DIR / "config" / "models.yaml"
+        return config.yaml.safe_load(base_path.read_text(encoding="utf-8"))
+
+    def _write_temp_yaml(self, name: str, data: dict) -> Path:
+        path = Path(self._tmpdir.name) / name
+        path.write_text(
+            config.yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        config.CONFIG_PATH = path
+        config._LAST_CONFIG_WARNING_KEY = None
+        return path
+
+    def test_invalid_timeout_and_temperature_fallback_safely_without_runtime_exception(self) -> None:
+        # 1. ollama.request_timeout_sec: bad
+        cfg_bad_timeout = self._load_base_models_yaml()
+        cfg_bad_timeout["ollama"]["request_timeout_sec"] = "bad"
+        self._write_temp_yaml("bad_timeout.yaml", cfg_bad_timeout)
+
+        loaded, status = config.load_models_config_with_status()
+        self.assertFalse(status["ok"])
+        self.assertTrue(status["used_fallback"])
+        self.assertEqual(status["fallback_roles"], [])
+        self.assertEqual(status["fallback_params"], {"ollama.request_timeout_sec": 90})
+        self.assertTrue(
+            any("ollama.request_timeout_sec" in e and "90" in e for e in status["errors"])
+        )
+        self.assertEqual(loaded["ollama"]["request_timeout_sec"], 90)
+
+        model, temp, timeout, keep_alive = agents._resolve_agent_params("scribe")
+        self.assertEqual(model, "qwen2.5:14b")
+        self.assertEqual(temp, 0.1)
+        self.assertEqual(timeout, 90)
+        self.assertEqual(keep_alive, -1)
+
+        checked = agents.check_configured_models(
+            ["llama3.1:latest", "qwen2.5:14b", "gemma3:12b"],
+            ollama_connected=True,
+        )
+        self.assertFalse(checked["roles"]["scribe"]["using_default"])
+        self.assertEqual(checked["roles"]["scribe"]["model"], "qwen2.5:14b")
+
+        # 2. agents.scribe.temperature: invalid
+        cfg_bad_temp = self._load_base_models_yaml()
+        cfg_bad_temp["agents"]["scribe"]["temperature"] = "invalid"
+        self._write_temp_yaml("bad_temp.yaml", cfg_bad_temp)
+
+        loaded_t, status_t = config.load_models_config_with_status()
+        self.assertFalse(status_t["ok"])
+        self.assertTrue(status_t["used_fallback"])
+        self.assertEqual(status_t["fallback_roles"], [])
+        self.assertEqual(status_t["fallback_params"], {"agents.scribe.temperature": 0.1})
+        self.assertTrue(
+            any("agents.scribe.temperature" in e and "0.1" in e for e in status_t["errors"])
+        )
+        self.assertEqual(loaded_t["agents"]["scribe"]["temperature"], 0.1)
+
+        model_t, temp_t, timeout_t, keep_alive_t = agents._resolve_agent_params("scribe")
+        self.assertEqual(model_t, "qwen2.5:14b")
+        self.assertEqual(temp_t, 0.1)
+        self.assertEqual(timeout_t, 90)
+        self.assertEqual(keep_alive_t, -1)
+
+    def test_numeric_boundary_values_valid_and_invalid(self) -> None:
+        # 有効な境界値（keep_alive=-1/0, timeout=1/86400, temp=0/2.0 等）
+        valid_cases = [
+            {
+                "ollama": {"request_timeout_sec": 1, "keep_alive": -1},
+                "facilitator": {"temperature": 0, "cooldown_sec": 0, "silence_wait_ms": 0},
+                "summarizer": {"temperature": 2.0, "num_ctx": 512, "max_input_chars": 500, "chunk_chars": 300},
+            },
+            {
+                "ollama": {"request_timeout_sec": 86400, "keep_alive": 0},
+                "facilitator": {"temperature": 2.0, "cooldown_sec": 86400, "silence_wait_ms": 600000},
+                "summarizer": {"temperature": 0.0, "num_ctx": 1048576, "max_input_chars": 2000000, "chunk_chars": 2000000},
+            },
+        ]
+        for idx, case in enumerate(valid_cases):
+            data = self._load_base_models_yaml()
+            data["ollama"].update(case["ollama"])
+            data["agents"]["facilitator"].update(case["facilitator"])
+            data["agents"]["summarizer"].update(case["summarizer"])
+            self._write_temp_yaml(f"valid_boundary_{idx}.yaml", data)
+
+            _, status = config.load_models_config_with_status()
+            self.assertTrue(status["ok"], msg=f"case {idx} errors={status['errors']}")
+            self.assertFalse(status["used_fallback"])
+            self.assertEqual(status["fallback_params"], {})
+
+            _, fac_temp, timeout, keep_alive = agents._resolve_agent_params("facilitator")
+            self.assertEqual(timeout, case["ollama"]["request_timeout_sec"])
+            self.assertEqual(keep_alive, case["ollama"]["keep_alive"])
+            self.assertEqual(fac_temp, float(case["facilitator"]["temperature"]))
+            limits = agents._resolve_summarizer_limits()
+            self.assertEqual(limits["num_ctx"], case["summarizer"]["num_ctx"])
+            self.assertEqual(limits["max_input_chars"], case["summarizer"]["max_input_chars"])
+            self.assertEqual(limits["chunk_chars"], case["summarizer"]["chunk_chars"])
+
+        # 不正な境界値（既定値へフォールバックし、推論パラメータ取得で例外が出ない）
+        invalid_cases = [
+            ("ollama", "keep_alive", -2, -1),
+            ("ollama", "keep_alive", "5m", -1),
+            ("ollama", "keep_alive", False, -1),
+            ("ollama", "request_timeout_sec", 0, 90),
+            ("ollama", "request_timeout_sec", True, 90),
+            ("ollama", "request_timeout_sec", 1.5, 90),
+            ("agents.facilitator", "temperature", -0.1, 0.4),
+            ("agents.facilitator", "temperature", 2.1, 0.4),
+            ("agents.facilitator", "temperature", True, 0.4),
+            ("agents.facilitator", "temperature", None, 0.4),
+            ("agents.facilitator", "cooldown_sec", -1, 300),
+            ("agents.facilitator", "silence_wait_ms", "fast", 2500),
+            ("agents.summarizer", "num_ctx", 511, 8192),
+            ("agents.summarizer", "num_ctx", "8192", 8192),
+            ("agents.summarizer", "max_input_chars", 499, 12000),
+            ("agents.summarizer", "chunk_chars", 299, 4500),
+        ]
+        for idx, (section, key, bad_val, expected_default) in enumerate(invalid_cases):
+            data = self._load_base_models_yaml()
+            if section == "ollama":
+                data["ollama"][key] = bad_val
+                full_key = f"ollama.{key}"
+            else:
+                role = section.split(".", 1)[1]
+                data["agents"][role][key] = bad_val
+                full_key = f"agents.{role}.{key}"
+
+            self._write_temp_yaml(f"invalid_boundary_{idx}.yaml", data)
+            loaded, status = config.load_models_config_with_status()
+            self.assertFalse(status["ok"], msg=f"{full_key}={bad_val!r} should fail")
+            self.assertTrue(status["used_fallback"])
+            self.assertEqual(status["fallback_params"].get(full_key), expected_default)
+            self.assertTrue(any(full_key in e for e in status["errors"]))
+
+            # どのケースでも推論パラメータ取得で ValueError / TypeError が出ないこと
+            for role in ("facilitator", "scribe", "summarizer"):
+                model, temp, timeout, keep_alive = agents._resolve_agent_params(role)
+                self.assertTrue(model)
+                self.assertIsInstance(temp, float)
+                self.assertIsInstance(timeout, int)
+                self.assertIsInstance(keep_alive, int)
+            limits = agents._resolve_summarizer_limits()
+            self.assertGreaterEqual(limits["num_ctx"], 512)
+            self.assertGreaterEqual(limits["max_input_chars"], 500)
+            self.assertGreaterEqual(limits["chunk_chars"], 300)
+            if section == "ollama":
+                self.assertEqual(loaded["ollama"][key], expected_default)
+            else:
+                role = section.split(".", 1)[1]
+                self.assertEqual(loaded["agents"][role][key], expected_default)
+
+
+class TestIssue59BoardVersionStrictValidation(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_data_dir = config.DATA_DIR
+        self._orig_videos_dir = config.VIDEOS_DIR
+        self._orig_models_dir = config.MODELS_DIR
+        config.DATA_DIR = Path(self._tmpdir.name)
+        config.VIDEOS_DIR = Path(self._tmpdir.name) / "videos"
+        config.MODELS_DIR = Path(self._tmpdir.name) / "models"
+        db.init_db()
+        project = db.create_project("Issue59検証案件", "テスト社")
+        created = db.create_meeting(
+            project_id=project["id"],
+            title="Issue59会議",
+            agenda="版型厳格化検証",
+            duration_minutes=30,
+            carry_over=False,
+        )
+        self.meeting_id = created["meeting"]["id"]
+
+    async def asyncTearDown(self) -> None:
+        config.DATA_DIR = self._orig_data_dir
+        config.VIDEOS_DIR = self._orig_videos_dir
+        config.MODELS_DIR = self._orig_models_dir
+        self._tmpdir.cleanup()
+
+    async def test_db_and_endpoint_handlers_reject_non_positive_or_non_int_expected_version(self) -> None:
+        db.upsert_manual_board_item(
+            self.meeting_id,
+            category="decisions",
+            content="公開日は15日",
+            is_locked=True,
+            expected_version=None,
+        )
+        item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+        self.assertEqual(item["version"], 1)
+
+        invalid_values = [True, False, 1.0, 1.5, "1", "true", "false", 0, -1]
+        for bad in invalid_values:
+            with self.assertRaises(ValueError):
+                db.upsert_manual_board_item(
+                    self.meeting_id,
+                    category="decisions",
+                    content="不正更新",
+                    item_id=item["id"],
+                    expected_version=bad,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(ValueError):
+                db.delete_board_item(
+                    self.meeting_id,
+                    item["id"],
+                    expected_version=bad,  # type: ignore[arg-type]
+                )
+
+        stubs = _build_fastapi_stubs_for_main_tests()
+        patch_ctx = mock.patch.dict(sys.modules, stubs)
+        with patch_ctx:
+            sys.modules.pop("backend.main", None)
+            sys.modules.pop("backend.auth", None)
+            from backend import main as backend_main
+
+            try:
+                for bad in invalid_values:
+                    with self.assertRaises(backend_main.HTTPException) as patch_exc:
+                        await backend_main.api_patch_board_item(
+                            self.meeting_id,
+                            backend_main.BoardItemPatchRequest(
+                                item_id=item["id"],
+                                category="decisions",
+                                content="公開日は17日",
+                                is_locked=True,
+                                expected_version=bad,
+                            ),
+                        )
+                    self.assertEqual(patch_exc.exception.status_code, 400)
+
+                invalid_delete_values = [
+                    True,
+                    False,
+                    1.0,
+                    1.5,
+                    "1.0",
+                    "1.5",
+                    "true",
+                    "false",
+                    "0",
+                    "-1",
+                    0,
+                    -1,
+                ]
+                for bad_del in invalid_delete_values:
+                    with self.assertRaises(backend_main.HTTPException) as del_exc:
+                        await backend_main.api_delete_board_item(
+                            self.meeting_id,
+                            item["id"],
+                            expected_version=bad_del,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(del_exc.exception.status_code, 400)
+
+                current = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+                self.assertEqual(current["content"], "公開日は15日")
+                self.assertEqual(current["version"], 1)
+            finally:
+                sys.modules.pop("backend.main", None)
+                sys.modules.pop("backend.auth", None)
+
+    async def test_real_fastapi_http_patch_and_delete_expected_version_validation(self) -> None:
+        has_real_fastapi = (
+            importlib.util.find_spec("fastapi") is not None
+            and importlib.util.find_spec("pydantic") is not None
+        )
+        if not has_real_fastapi:
+            self.skipTest("fastapi/pydantic not installed in host Python")
+
+        orig_dist_dir = config.FRONTEND_DIST_DIR
+        config.FRONTEND_DIST_DIR = Path(self._tmpdir.name) / "missing_dist"
+        sys.modules.pop("backend.main", None)
+        sys.modules.pop("backend.auth", None)
+
+        from backend import auth as real_auth, main as real_main
+
+        try:
+            token = real_auth.create_session_token()
+            cookie_hdr = (
+                b"cookie",
+                f"{real_auth.COOKIE_NAME}={token}".encode("utf-8"),
+            )
+
+            async def _call_asgi(
+                method: str,
+                path: str,
+                *,
+                query: str = "",
+                raw_body: bytes = b"",
+            ) -> tuple[int, dict]:
+                sent: list[dict] = []
+                req_sent = False
+
+                async def receive() -> dict:
+                    nonlocal req_sent
+                    if not req_sent:
+                        req_sent = True
+                        return {"type": "http.request", "body": raw_body, "more_body": False}
+                    return {"type": "http.disconnect"}
+
+                async def send(msg: dict) -> None:
+                    sent.append(msg)
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("utf-8"),
+                    "query_string": query.encode("utf-8"),
+                    "headers": [
+                        cookie_hdr,
+                        (b"content-type", b"application/json"),
+                    ],
+                }
+                await real_main.app(scope, receive, send)
+                status = next(
+                    m["status"] for m in sent if m["type"] == "http.response.start"
+                )
+                body_bytes = b"".join(
+                    m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+                )
+                return status, json.loads(body_bytes.decode("utf-8"))
+
+            patch_path = f"/api/meetings/{self.meeting_id}/board-items"
+
+            # 1. 新規追加は expected_version 省略で登録でき、version=1
+            st_add, body_add = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "category": "decisions",
+                        "content": "公開日は15日",
+                        "is_locked": True,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_add, 200)
+            item = body_add["board"]["decisions"][0]
+            item_id = item["id"]
+            self.assertEqual(item["version"], 1)
+
+            # 2. 既存項目更新で true / false / 小数 / 数値文字列 / 0 / 負数 を拒否し内容・版を維持
+            for bad_raw in ("true", "false", "1.0", "1.5", '"1"', "0", "-1"):
+                payload = (
+                    f'{{"item_id": {json.dumps(item_id)}, '
+                    f'"category": "decisions", '
+                    f'"content": "公開日は17日", '
+                    f'"is_locked": true, '
+                    f'"expected_version": {bad_raw}}}'
+                ).encode("utf-8")
+                st_bad, _ = await _call_asgi("PATCH", patch_path, raw_body=payload)
+                self.assertEqual(st_bad, 400, msg=f"expected_version={bad_raw} should be 400")
+                cur_item = db.get_meeting_detail(self.meeting_id)["board"]["decisions"][0]
+                self.assertEqual(cur_item["content"], "公開日は15日")
+                self.assertEqual(cur_item["version"], 1)
+
+            # 3. 最新版 1 の更新は成功し version=2 になる
+            st_ok, body_ok = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "item_id": item_id,
+                        "category": "decisions",
+                        "content": "公開日は17日",
+                        "is_locked": True,
+                        "expected_version": 1,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(body_ok["board"]["decisions"][0]["content"], "公開日は17日")
+            self.assertEqual(body_ok["board"]["decisions"][0]["version"], 2)
+
+            # 4. 古い版 1 の再更新は従来どおり HTTP 409
+            st_stale, body_stale = await _call_asgi(
+                "PATCH",
+                patch_path,
+                raw_body=json.dumps(
+                    {
+                        "item_id": item_id,
+                        "category": "decisions",
+                        "content": "公開日は18日",
+                        "is_locked": True,
+                        "expected_version": 1,
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_stale, 409)
+            self.assertEqual(body_stale["error_code"], "board_item_version_conflict")
+
+            # 5. DELETE のクエリパラメータも真偽値・小数等を拒否し、最新版 2 では成功する
+            del_path = f"/api/meetings/{self.meeting_id}/board-items/{item_id}"
+            for bad_q in (
+                "expected_version=true",
+                "expected_version=false",
+                "expected_version=1.0",
+                "expected_version=1.5",
+                "expected_version=0",
+            ):
+                st_del_bad, _ = await _call_asgi("DELETE", del_path, query=bad_q)
+                self.assertEqual(st_del_bad, 400, msg=f"{bad_q} should be 400")
+                self.assertEqual(
+                    len(db.get_meeting_detail(self.meeting_id)["board"]["decisions"]),
+                    1,
+                )
+
+            st_del_ok, body_del_ok = await _call_asgi(
+                "DELETE", del_path, query="expected_version=2"
+            )
+            self.assertEqual(st_del_ok, 200)
+            self.assertEqual(body_del_ok["board"]["decisions"], [])
+        finally:
+            config.FRONTEND_DIST_DIR = orig_dist_dir
+            sys.modules.pop("backend.main", None)
+            sys.modules.pop("backend.auth", None)
 
 
 if __name__ == "__main__":

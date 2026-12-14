@@ -1253,15 +1253,11 @@ def sync_board_from_scribe(
 
 
 def _validate_expected_version(expected_version: int | None, *, action_label: str) -> int:
-    if expected_version is None or isinstance(expected_version, bool):
+    if expected_version is None:
         raise ValueError(f"既存項目の{action_label}には expected_version の指定が必要です。")
-    try:
-        ver = int(expected_version)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("expected_version は 1 以上の整数で指定してください。") from exc
-    if ver < 1:
+    if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
         raise ValueError("expected_version は 1 以上の整数で指定してください。")
-    return ver
+    return expected_version
 
 
 def upsert_manual_board_item(
